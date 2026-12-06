@@ -612,8 +612,7 @@ async function poll() {
     renderState(state);
     return;
   }
-  const active = ["starting", "loading", "stopping"].includes(state.state);
-  if (currentPage === "logs" || active) await pollLogs();
+  await pollLogs();                              // always: the overview's activity card reads the same lines
 }
 
 /* ---- the log ---- */

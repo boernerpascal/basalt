@@ -45,11 +45,14 @@ start a server on its own port and says so.
 
 The system's app search lists installed applications, and neither a web page nor a loopback server is one. The
 panel therefore also exists as a desktop window: `python3 -m desktop` (the system Python's GTK 4 and libadwaita)
-opens the same form, profiles, lifecycle and log in a window, over the same loopback API, drawn without a browser:
-Cairo paints it and no GPU driver loads, so it costs nothing of the VRAM a browser would. It attaches to a panel
-that already runs on this PC, or starts `bin/basalt controller` itself and ends it with itself; the server that
-starts dies with that panel, as above. `--port N` names the address to look for or start, and `--screenshot=PATH`
-captures the window for docs and quits.
+opens the same controller in a window, over the same loopback API, drawn without a browser: Cairo paints it and no
+GPU driver loads, so it costs nothing of the VRAM a browser would. The window carries the page's own shell -- a
+header with the mark, a labelled status chip and the dashboard door, a left navigation (Overview, Model,
+Generation, Server, Advanced, Logs), an overview of profile, model, configuration and status, the same grouped
+settings with labels above inputs, the managed server's log, and the persistent launch strip with the one ember
+action. It attaches to a panel that already runs on this PC, or starts `bin/basalt controller` itself and ends it
+with itself; the server that starts dies with that panel, as above. `--port N` names the address to look for or
+start, `--size=WxH` the window's first size, and `--screenshot=PATH` captures the window for docs and quits.
 
 Put either in `~/.local/share/applications`, then run `update-desktop-database ~/.local/share/applications`:
 

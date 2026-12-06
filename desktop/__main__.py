@@ -63,6 +63,7 @@ def main():
     args = sys.argv[1:]
     screenshot = None
     web = False
+    size = (1020, 820)
     port = 8080
     i = 0
     while i < len(args):
@@ -72,6 +73,10 @@ def main():
             args.pop(i)
         elif a == "--web":
             web = True
+            args.pop(i)
+        elif a.startswith("--size="):
+            w, _, h = a.split("=", 1)[1].partition("x")
+            size = (int(w), int(h))
             args.pop(i)
         elif a == "--port":
             port = int(args[i + 1])
@@ -102,7 +107,7 @@ def main():
             return 0
         from .api import Api
         from .app import PanelApp
-        app = PanelApp(Api(url), chosen, screenshot)
+        app = PanelApp(Api(url), chosen, screenshot, size=size)
         return app.run(args)
     finally:
         if proc is not None and proc.poll() is None:

@@ -552,6 +552,24 @@ class HttpGuards(unittest.TestCase):
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", old), timeout=2)
 
+    def test_the_fields_and_the_defaults_over_http(self):
+        code, body, _ = self.panel.request("GET", "/api/fields")
+        self.assertEqual(code, 200)
+        keys = [f["key"] for f in body["fields"]]
+        self.assertEqual(keys[0], "model")
+        self.assertIn("max-context", keys)
+        self.assertIn("conversation-cache-disk-mib", keys)
+        self.assertTrue(all({"key", "where", "type", "group", "label"} <= set(f) for f in body["fields"]))
+        code, body, _ = self.panel.request("GET", "/api/defaults")
+        self.assertEqual((code, body["config"], body["error"]), (200, None, None))
+        (self.dir / "data" / "defaults.json").write_text(json.dumps(make_cfg(self.model, 8080)))
+        code, body, _ = self.panel.request("GET", "/api/defaults")
+        self.assertEqual(body["config"]["models"][0]["model"], self.model)
+        (self.dir / "data" / "defaults.json").write_text("{broken")
+        code, body, _ = self.panel.request("GET", "/api/defaults")
+        self.assertEqual(code, 200)
+        self.assertIn("not valid JSON", body["error"])
+
     def test_a_taken_port_moves_the_panel_and_warns(self):
         squatter = socket.socket()
         squatter.bind(("127.0.0.1", 0))

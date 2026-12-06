@@ -14,90 +14,9 @@ const el = (tag, cls, text) => {
 const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour12: false });
 const giB = (n) => `${(n / 1024 ** 3).toFixed(1)} GiB`;
 
-/* One field: the config key (as Basalt writes it), the section it lives in, and its control. `ph` is the
-   placeholder, which says the default Basalt or the pack keeps when the field is left empty; never a value. */
-const FIELDS = [
-  { key: "model", where: "entry", type: "text", group: "model", wide: true, label: "Model file (.basalt)",
-    ph: "/path/to/pack.basalt", hint: "A local path. The panel reads the pack in place; it never uploads or copies it." },
-  { key: "alias", where: "entry", type: "text", group: "model", label: "Alias",
-    hint: "The model name the API reports. Empty: the name stored in the model file." },
-  { key: "gpu", where: "entry", type: "text", group: "model", label: "GPU", ph: "0",
-    hint: "Cards as nvidia-smi numbers them: 0, a list like 0,1 (the first is the main card), or all." },
-  { key: "gpu-mode", where: "entry", type: "select", group: "model", label: "GPU mode",
-    options: [["", "default"], ["peer", "peer"], ["split", "split"], ["tensor", "tensor"], ["pool", "pool"]],
-    hint: "What two or more cards do together. Required when gpu names two or more; an error with one." },
-  { key: "gpu-share", where: "entry", type: "text", group: "model", label: "GPU shares", ph: "3,1",
-    hint: "Relative shares, one positive number per card. Empty: by the mode." },
-  { key: "max-context", where: "engine", type: "int", group: "model", label: "Max context", unit: "tokens", ph: "8192",
-    hint: "The longest context; every slot reaches it. The KV cache grows with it." },
-  { key: "max-running", where: "entry", type: "int", group: "model", label: "Max running requests", ph: "the model's most",
-    hint: "1..64. The rest wait in arrival order. A model of one slot refuses it." },
-  { key: "kv", where: "engine", type: "select", group: "model", label: "KV format",
-    options: [["", "default (the model's)"], ["fp16", "fp16"], ["fp8", "fp8"], ["int8", "int8"], ["nvfp4", "nvfp4"],
-              ["q4_0", "q4_0"], ["k8v4", "k8v4"], ["k8v5", "k8v5"]],
-    hint: "Each model takes its own values; Basalt refuses the others at start, and the panel shows that error." },
-  { key: "vision", where: "entry", type: "text", group: "model", label: "Vision", ph: "off",
-    hint: "off (the default), dynamic, cpu or a GPU number. Needs a model file with a vision projector." },
-
-  { key: "temperature", where: "entry", type: "float", group: "sample", label: "Temperature",
-    hint: "0 is greedy; higher is more random. Empty: the model file's, else the engine's." },
-  { key: "top-p", where: "entry", type: "float", group: "sample", label: "Top-p",
-    hint: "Nucleus cutoff, 0 < value <= 1 (1 = off)." },
-  { key: "top-k", where: "entry", type: "int", group: "sample", label: "Top-k",
-    hint: "Keep the K likeliest tokens (0 or -1 = off: every token)." },
-  { key: "min-p", where: "entry", type: "float", group: "sample", label: "Min-p",
-    hint: "Drop tokens less likely than this times the likeliest, 0..1 (0 = off)." },
-  { key: "presence-penalty", where: "entry", type: "float", group: "sample", label: "Presence penalty",
-    hint: "Flat penalty on a token seen in the window (0 = off)." },
-  { key: "frequency-penalty", where: "entry", type: "float", group: "sample", label: "Frequency penalty",
-    hint: "Penalty growing with how often a token was seen (0 = off)." },
-  { key: "repetition-penalty", where: "entry", type: "float", group: "sample", label: "Repetition penalty",
-    hint: "Multiplicative penalty on seen tokens, > 0 (1 = off)." },
-  { key: "penalty-last-n", where: "entry", type: "int", group: "sample", label: "Penalty window", unit: "tokens",
-    ph: "64", hint: "How far back the penalties look, 0..4096." },
-  { key: "reasoning-effort", where: "entry", type: "select", group: "sample", label: "Reasoning effort",
-    options: [["", "default (the template's)"], ["none", "none"], ["low", "low"], ["medium", "medium"],
-              ["high", "high"], ["xhigh", "xhigh"], ["max", "max"]],
-    hint: "The default for requests that name no effort. Unset, the model's template decides." },
-  { key: "reasoning-budget-tokens", where: "entry", type: "int", group: "sample", label: "Reasoning budget", unit: "tokens",
-    ph: "0", hint: "The default thinking budget for requests that name none (0 = none)." },
-  { key: "thinking-loop-tokens", where: "entry", type: "int", group: "sample", label: "Thinking-loop limit", unit: "tokens",
-    ph: "256", hint: "End the thinking when one token repeats this many times in a row (0 = never)." },
-
-  { key: "host", where: "server", type: "text", group: "server", label: "Host", ph: "127.0.0.1",
-    hint: "The server's listen address: 127.0.0.1 is this PC only." },
-  { key: "port", where: "server", type: "int", group: "server", label: "Port", ph: "8080",
-    hint: "The server's TCP port. The panel's own port is separate." },
-
-  { key: "vram-reserve-mib", where: "engine", type: "int", group: "mem", label: "VRAM reserve", unit: "MiB", ph: "700",
-    hint: "VRAM kept free on the main card. The floor is 256 on Windows and WSL2, 128 on Linux; models differ." },
-  { key: "ram-reserve-mib", where: "engine", type: "int", group: "mem", label: "RAM reserve", unit: "MiB", ph: "2048",
-    hint: "RAM left free for the rest of the system. 0 turns the guard off." },
-  { key: "resident-experts", where: "engine", type: "tri", group: "mem", label: "Resident experts",
-    options: [["", "default"], ["true", "on"], ["false", "off"]],
-    hint: "Keep experts the GPU does not hold in page-locked RAM. The models that take it: those with a resident tier." },
-  { key: "resident-budget-gib", where: "engine", type: "float", group: "mem", label: "Resident budget", unit: "GiB",
-    hint: "At most this many GiB of experts in RAM. Empty: automatic." },
-  { key: "conversation-cache-mib", where: "engine", type: "int", group: "mem", label: "Conversation cache", unit: "MiB",
-    ph: "0", hint: "RAM budget for parked conversations (0 = off)." },
-  { key: "conversation-cache-slots", where: "engine", type: "int", group: "mem", label: "Cache conversations", ph: "4",
-    hint: "Most parked conversations." },
-  { key: "conversation-cache-min-free-mib", where: "engine", type: "int", group: "mem", label: "Cache min free", unit: "MiB",
-    ph: "2560", hint: "Physical RAM kept free when parking." },
-  { key: "conversation-cache-min-tokens", where: "engine", type: "int", group: "mem", label: "Cache min tokens",
-    ph: "0", hint: "Park only conversations of at least this many tokens." },
-  { key: "conversation-cache-disk-mib", where: "engine", type: "int", group: "mem", label: "Disk cache", unit: "MiB",
-    ph: "0", hint: "Disk budget for parked conversations (0 = off)." },
-
-  { key: "spec", where: "engine", type: "int", group: "draft", label: "Spec", unit: "tokens",
-    hint: "Verify drafting windows of at most N tokens; 0 or 1 turns it off. The default is the model's." },
-  { key: "prefill", where: "engine", type: "text", group: "draft", label: "Prefill", ph: "auto",
-    hint: "Prompt chunk size: auto, auto:N or a token count. A model without the flag skips it." },
-  { key: "prompt-cache", where: "engine", type: "int", group: "draft", label: "Prompt cache", ph: "6",
-    hint: "Conversation checkpoints a conversation keeps (0 = off)." },
-  { key: "checkpoint-pool-mib", where: "engine", type: "int", group: "draft", label: "Checkpoint pool", unit: "MiB",
-    ph: "4096", hint: "Page-locked RAM the checkpoints of every slot share." },
-];
+/* One field: the config key (as Basalt writes it), the section it lives in, and its control. The definitions
+   themselves come from the panel's /api/fields, so the web page and the native window share one source. */
+let FIELDS = [];
 const GROUPS = { model: "#g-model", sample: "#g-sample", server: "#g-server", mem: "#g-mem", draft: "#g-draft" };
 const SECTIONS = { entry: "models[0]", engine: "engine", server: "server" };
 const BIG_CONTEXT = 131072;                    // above this, the KV cache and a long conversation are worth a word
@@ -109,6 +28,7 @@ let modelInfo = null;            // what /api/model-info last said about the mod
 let busy = false;                // an action is in flight: no second click
 let portWarnDismissed = false;   // the taken-port banner, dismissed by hand for this visit
 let state = { state: "stopped" };
+let defaultsCfg = null;         // the data dir's defaults.json, what a new settings page opens with
 let logCursor = 0;
 
 /* ---- the form ---- */
@@ -234,11 +154,10 @@ function showKept() {
   kept.textContent = "";
   if (!base) return;
   const s = fieldSection(base);
-  const known = { entry: new Set(), engine: new Set(), server: new Set() };
-  for (const f of FIELDS) known[f.where].add(f.key);
+  const known = new Set(FIELDS.map((f) => f.key));      // every key the form reads, wherever the file put it
   for (const [where, section] of Object.entries(s)) {
     for (const [k, v] of Object.entries(section)) {
-      if (known[where].has(k)) continue;
+      if (known.has(k)) continue;
       kept.append(el("div", null, `${SECTIONS[where]}.${k} = ${JSON.stringify(v)}`));
     }
   }
@@ -648,8 +567,19 @@ async function pollLogs() {
 
 /* ---- wiring ---- */
 function init() {
-  buildForm();
-  applyConfig({ version: 2, models: [{}] });
+  (async () => {
+    try {
+      FIELDS = (await api("GET", "/api/fields")).fields;
+    } catch (e) {
+      return showMsg("err", "the panel's fields did not load", e.errors || [e.message]);
+    }
+    try {
+      defaultsCfg = (await api("GET", "/api/defaults")).config;
+    } catch {
+      defaultsCfg = null;                       // no defaults file: an empty form
+    }
+    buildForm();
+    applyConfig(defaultsCfg ? JSON.parse(JSON.stringify(defaultsCfg)) : { version: 2, models: [{}] });
   $("#save").addEventListener("click", saveProfile);
   $("#del").addEventListener("click", deleteProfile);
   $("#import").addEventListener("click", importConfig);
@@ -666,7 +596,7 @@ function init() {
     const name = ev.target.value;
     $("#del").disabled = !name;
     if (!name) {
-      applyConfig({ version: 2, models: [{}] });
+      applyConfig(defaultsCfg ? JSON.parse(JSON.stringify(defaultsCfg)) : { version: 2, models: [{}] });
       savedJson = null;
       $("#pname").value = "";
       hideMsg();
@@ -684,6 +614,7 @@ function init() {
   refreshProfiles();
   poll();
   setInterval(poll, 1500);
+  })();
 }
 
 document.addEventListener("DOMContentLoaded", init);

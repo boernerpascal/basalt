@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -550,6 +551,59 @@ class HttpGuards(unittest.TestCase):
         self.assertEqual(self.panel.ctl.port, new)
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", old), timeout=2)
+
+    def test_a_taken_port_moves_the_panel_and_warns(self):
+        squatter = socket.socket()
+        squatter.bind(("127.0.0.1", 0))
+        taken = squatter.getsockname()[1]
+        squatter.listen(1)
+        self.addCleanup(squatter.close)
+        moved = ctl.Controller("127.0.0.1", taken, self.dir / "data2", "/nonexistent")
+        warning = moved.serve()
+        self.addCleanup(moved.shutdown)
+        self.assertIn(str(taken), warning)                 # what took it and where the panel went
+        self.assertIn(str(taken + 1), warning)
+        self.assertEqual(moved.port, taken + 1)
+        self.assertEqual(moved.state()["port_warning"], warning)
+        conn = http.client.HTTPConnection("127.0.0.1", moved.port, timeout=5)
+        conn.request("GET", "/api/state")
+        r = conn.getresponse()
+        body = json.loads(r.read())
+        conn.close()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(body["port_warning"], warning)
+        quiet = ctl.Controller("127.0.0.1", free_port(), self.dir / "data4", "/nonexistent")
+        self.assertEqual(quiet.serve(), "")                # a free port asks for no warning
+        quiet.shutdown()
+
+    def test_the_warning_reaches_the_terminal_and_the_page(self):
+        squatter = socket.socket()
+        squatter.bind(("127.0.0.1", 0))
+        taken = squatter.getsockname()[1]
+        squatter.listen(1)
+        self.addCleanup(squatter.close)
+        proc = subprocess.Popen([sys.executable, "-m", "serve.controller", "--port", str(taken),
+                                 "--data-dir", str(self.dir / "data5")],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(ROOT))
+
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+        self.addCleanup(stop)
+        line = proc.stdout.readline()
+        self.assertIn(f"port {taken}", line)
+        end = time.time() + 10
+        body = None
+        while time.time() < end:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{taken + 1}/api/state", timeout=2) as r:
+                    body = json.loads(r.read())
+                break
+            except (OSError, ValueError):
+                time.sleep(0.2)
+        self.assertIsNotNone(body, "the panel never answered on the port it moved to")
+        self.assertIn(str(taken), body["port_warning"])
 
     def test_the_panel_port_refusals(self):
         squatter = socket.socket()

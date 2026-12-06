@@ -107,6 +107,7 @@ let savedJson = null;            // the config as last saved or loaded, for the 
 let runningJson = null;          // the config the running server was started with
 let modelInfo = null;            // what /api/model-info last said about the model field
 let busy = false;                // an action is in flight: no second click
+let portWarnDismissed = false;   // the taken-port banner, dismissed by hand for this visit
 let state = { state: "stopped" };
 let logCursor = 0;
 
@@ -590,6 +591,13 @@ function renderState(st) {
   if (live) $("#dash").href = st.endpoint;
   const pp = $("#panel-port");
   if (st.controller_port && document.activeElement !== pp) pp.value = String(st.controller_port);
+  const pw = $("#portwarn");
+  if (st.port_warning && !portWarnDismissed) {
+    $("#portwarn-t").textContent = st.port_warning;
+    pw.hidden = false;
+  } else {
+    pw.hidden = true;
+  }
   const meta = [];
   if (st.endpoint) meta.push(`API: ${st.endpoint}v1`);
   if (st.engine_bin) meta.push(`engine: ${st.engine_bin}${st.engine_bin_found ? "" : " (missing: build Basalt first)"}`);
@@ -649,6 +657,10 @@ function init() {
   $("#start").addEventListener("click", startServer);
   $("#stop").addEventListener("click", stopServer);
   $("#panel-move").addEventListener("click", movePanel);
+  $("#portwarn-x").addEventListener("click", () => {
+    portWarnDismissed = true;
+    $("#portwarn").hidden = true;
+  });
   $("#panel-port").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); movePanel(); } });
   $("#prof").addEventListener("change", async (ev) => {
     const name = ev.target.value;

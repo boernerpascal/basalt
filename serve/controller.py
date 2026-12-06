@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import io
 import json
 import os
@@ -233,6 +234,23 @@ def port_free(host: str, port) -> bool:
         return True
     except OSError:
         return False
+
+
+def bind_panel(host: str, port: int, make_server, span: int = 100):
+    """(server, the port it listens on, the warning): the panel's socket on `port`, or on the next free port above
+    it when `port` is taken. A taken port is not a reason to stay closed -- the page is where the conflict gets
+    named -- so the move happens and the warning says what took the port and what to do about it."""
+    for cand in range(port, port + span):
+        try:
+            httpd = make_server((host, cand))
+        except OSError:
+            continue
+        warning = "" if cand == port else (
+            f"port {port} is already in use -- another program holds it, quite possibly a Basalt server that is "
+            f"running; the panel listens on {cand} instead. End that program to use {port}, or choose a different "
+            f"port for the panel with its header control.")
+        return httpd, cand, warning
+    raise OSError(errno.EADDRINUSE, "no free port above it", (host, port))
 
 
 def model_info(path_str) -> dict:
@@ -472,16 +490,21 @@ class Controller:
         self.host_names = host_names_for(host)
         self.httpd: Server | None = None
         self.handler = make_handler(self)
+        self.port_warning = ""
         self._stop = threading.Event()
         self._swap = threading.Lock()
         self._http_thread: threading.Thread | None = None
 
     # --- the panel's own listening socket -----------------------------------------
-    def serve(self) -> None:
-        """Listen and serve until shutdown(); the loop thread survives a port move."""
-        self.httpd = Server((self.host, self.port), self.handler)
+    def serve(self) -> str:
+        """Listen and serve until shutdown(); the loop thread survives a port move. A taken port moves the panel
+        to the next free one instead of keeping it closed, and the warning says so; returns it, empty when the
+        panel got the port it asked for."""
+        self.httpd, self.port, self.port_warning = bind_panel(self.host, self.port,
+                                                              lambda addr: Server(addr, self.handler))
         self._http_thread = threading.Thread(target=self._serve_loop, daemon=True, name="panel-http")
         self._http_thread.start()
+        return self.port_warning
 
     def _serve_loop(self) -> None:
         while not self._stop.is_set():
@@ -504,6 +527,7 @@ class Controller:
                 return False
             old, self.httpd = self.httpd, Server((self.host, port), self.handler)
             self.port = port
+            self.port_warning = ""                      # the move answered it
             old.shutdown()
             old.server_close()
         return True
@@ -529,7 +553,8 @@ class Controller:
         return {**snap,
                 "endpoint": f"http://{url_host(host)}:{port}/" if port else None,
                 "engine_bin": self.engine_bin, "engine_bin_found": os.path.exists(self.engine_bin),
-                "data_dir": str(self.data_dir), "controller_port": self.port}
+                "data_dir": str(self.data_dir), "controller_port": self.port,
+                "port_warning": self.port_warning}
 
     def profiles(self) -> list[dict]:
         out = []
@@ -881,12 +906,14 @@ def main(argv=None) -> int:
     engine_bin = engine_bin_of(a.engine_bin)
     ctrl = Controller(a.host, a.port, data_dir, engine_bin)
     try:
-        ctrl.serve()
+        warning = ctrl.serve()
     except OSError as e:
-        print(f"[controller] error: cannot listen on {a.host}:{a.port}: {e.strerror or e} "
-              "(another program holds the port, or pass --port)", file=sys.stderr)
+        print(f"[controller] error: cannot listen on {a.host}: {e.strerror or e} "
+              "(every port above the one asked for is taken, or pass --port)", file=sys.stderr)
         return 2
-    say(f"listening on http://{url_host(a.host)}:{a.port}/")
+    if warning:
+        say(f"warning: {warning}")
+    say(f"listening on http://{url_host(a.host)}:{ctrl.port}/")
     say(f"profiles: {data_dir / 'profiles'}")
     if os.path.exists(engine_bin):
         say(f"engine: {engine_bin}")

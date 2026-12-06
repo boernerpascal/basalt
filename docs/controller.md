@@ -31,9 +31,11 @@ live on the panel's port.
 
 The panel listens on 8080 by default, and `--port` moves it at start; the port control in its header moves the
 running panel to another port, and the page then reopens there (anything pinned to the old address keeps the old
-one). The server the panel starts takes its port from the config, and Basalt's own default for that port is 8080
-as well: with the panel on 8080, give the server another port. The panel refuses to start a server on its own port
-and says so.
+one). A port already taken does not keep the panel closed: it moves to the next free one and warns -- in the
+terminal and in a banner on the page -- naming what to do about it, end the program that holds the port or choose
+a different port for the panel. The server the panel starts takes its port from the config, and Basalt's own
+default for that port is 8080 as well: with the panel on 8080, give the server another port. The panel refuses to
+start a server on its own port and says so.
 
 ## Putting it in the system menu (Linux)
 

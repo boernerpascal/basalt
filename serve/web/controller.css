@@ -22,6 +22,8 @@
 .ctl-msg[data-k="warn"] { border-color: rgba(233, 195, 65, .4); }
 .ctl-msg[data-k="ok"] { border-color: rgba(163, 184, 75, .4); }
 .ctl-msg .t { font: 500 12px/1 var(--font-mono); color: var(--fg-3); text-transform: uppercase; letter-spacing: .1em; }
+.ctl-msg .pw-row { display: flex; gap: 14px; align-items: baseline; }
+.ctl-msg .pw-row span { flex: 1; font: 400 13px/1.6 var(--font-mono); color: var(--fg-2); word-break: break-word; }
 .ctl-msg[data-k="err"] .t { color: var(--err); }
 .ctl-msg[data-k="warn"] .t { color: var(--warn); }
 .ctl-msg[data-k="ok"] .t { color: var(--ok); }

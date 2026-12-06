@@ -1,0 +1,77 @@
+# The control panel
+
+A page on this PC only that configures a model pack and starts and stops `basalt serve`, before the server runs and
+while it runs. It is not a monitor: the live figures, the hardware and the logs stay on the server's own page, which
+the panel links to once the server answers.
+
+## Start it
+
+```sh
+bin/basalt controller                      # the page: http://127.0.0.1:8090
+bin/basalt controller --port 8100 --open   # another port, and the browser opens
+python -m serve.controller                 # the same page, run from the source tree
+```
+
+The panel runs in the source tree, like `basalt serve`, and starts the engine binary beside it (`bin/basalt`,
+`bin/basalt.exe` on Windows): build the engine first ([building](building.md)) or pass `--engine-bin`. Options:
+`--host` (a loopback address only), `--port`, `--data-dir`, `--engine-bin`, `--open`. It prints the address when it
+listens, and the server it starts stops with it.
+
+The page: a profile row (pick, save, delete; import and export a config file by local path), the form (Model,
+Sampling and reasoning, Server, and an Advanced drawer for memory, caches, drafting and prompt), a summary strip
+with the selected model, the GPUs, the context, the endpoint and the one action, and an output drawer with the
+startup progress and the server's recent lines.
+
+## Profiles and config files
+
+- A profile is a version 2 Basalt config: `bin/basalt serve --config FILE` takes a saved profile as it is. Profiles
+  and the run configs live under the data dir: `~/.local/share/basalt/controller` on Linux (`$XDG_DATA_HOME`
+  honoured), `%LOCALAPPDATA%\Basalt\controller` on Windows; `--data-dir` moves them.
+- **Import** reads a config file from a local path the user names; the pack is never uploaded or copied. Relative
+  `model`, `tokenizer` and `image-dir` paths resolve against the imported file, Basalt's rule for a config file's
+  directory, and the panel says what it resolved. **Export** writes the config to a `.json` path of your choosing.
+- Settings the form does not edit are kept: the page lists them under Advanced and writes them back untouched,
+  including further entries of a multi-model config (the form edits the first model). A config the panel cannot
+  round-trip is refused with Basalt's own message: an unknown top-level key, an `api-key`, a version 1 file.
+- An empty field is an omitted option, so Basalt keeps its own defaults; the placeholders say which default (the
+  engine's, or the pack's own sampling, read from the file). Units and automatic values are in each field's hint.
+- An API key is not a panel setting: Basalt refuses `api-key` in a config file, and the panel holds and sends no
+  key. An authenticated server is started outside the panel, with `--api-key-file` ([running](running.md)).
+
+## Starting and stopping
+
+Start validates with Basalt's own parser before anything spawns: option values and their ranges, the blocks a
+setting may sit in, the GPU rules, the model file's presence and a free port. Errors come back as Basalt words them
+(`argument --max-running: expected 1..64, not 99`). Then the panel runs `bin/basalt serve --config FILE` as a child
+process, with a structured argument list and never a shell.
+
+The state follows the process and its `/health`: Starting, Loading with the percent, Ready, Stopping, Failed with
+the exit status and the last lines. The dashboard link and the API endpoint appear once the server answers.
+
+Stop ends the server the panel started, through the server's own stop path, and ends it outright if it lingers. A
+process that merely holds the server's port is never touched, and a port already taken is refused before the start.
+
+**The managed server stops with the panel.** Closing the panel (Ctrl+C, a window close, or a crash) ends the server
+too: on Linux the kernel ties the child's death to the parent, on Windows a job object ends it. To keep a server
+running after the panel closes, start it with `bin/basalt serve` yourself. The panel's log of the server is bounded
+to the last 2000 lines.
+
+## Security
+
+- The panel binds a loopback address only (`127.0.0.1`, `localhost`, `::1`); a `--host` beyond this PC is refused.
+  It is a local control surface: it starts processes and writes files.
+- Every answer carries no-store, no framing and no CORS headers. A mutation needs a loopback peer, a JSON body and
+  this page's own origin, so no other web page reaches the API whatever its host; a DNS-rebinding page carries its
+  own site's name in `Host` and fails the Host check, as the server's own check does.
+- The panel runs no command you did not type into the form, and reads only what you name: the model file's header
+  (its name, architecture, vision projector and sampling defaults), the config file you import, the file you export
+  to. Profile names stay inside the data dir.
+
+## Limits
+
+- One model per profile in the form; several models are a config file's `models` list, and the panel keeps the
+  entries it does not show.
+- Windows: stopping first offers the server its console stop, then ends the process; the engine dies with the
+  server either way. Idle sleep and the RAM parking of several models are the server's own Linux-only features.
+- A personal run script is not an interface: the panel reads config files, never a shell script.
+- Benchmarks stay in `basalt-bench` ([running](running.md)).

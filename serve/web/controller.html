@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Basalt Controller</title>
+<link rel="icon" href="web/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="web/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="web/apple-touch-icon.png" sizes="180x180">
+<link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/controller.css">
+<script defer src="web/controller.js"></script>
+</head>
+<body class="ctl">
+
+<header class="top">
+  <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></div>
+  <div class="crumb">
+    <span class="crumb-sep" aria-hidden="true">/</span>
+    <span class="model">Controller</span>
+  </div>
+  <span class="grow"></span>
+  <span class="sp">
+    <span class="state" id="state" data-s="stopped">Stopped</span>
+    <span class="state" id="pct" data-s="loading" hidden></span>
+  </span>
+  <span class="pbar" id="pbar" hidden><i></i></span>
+  <a class="unload" id="dash" href="#" target="_blank" rel="noopener" hidden>Dashboard</a>
+  <span class="where" id="where"></span>
+</header>
+
+<main>
+  <div class="ctl-msg" id="msg" role="status" aria-live="polite" hidden></div>
+
+  <section class="ctl-profile" aria-label="Profile">
+    <div class="fld">
+      <label for="prof">Profile</label>
+      <select id="prof"><option value="">New settings (not saved)</option></select>
+    </div>
+    <div class="fld">
+      <label for="pname">Name</label>
+      <input id="pname" type="text" placeholder="a name for this profile" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="io">
+      <button type="button" class="ctl-btn ghost small" id="save">Save profile</button>
+      <button type="button" class="ctl-btn plain small" id="del" disabled>Delete</button>
+    </div>
+    <div class="ctl-io">
+      <div class="fld">
+        <label for="imp">Import a config file</label>
+        <input id="imp" type="text" placeholder="/path/to/config.json" autocomplete="off" spellcheck="false">
+      </div>
+      <button type="button" class="ctl-btn plain small" id="import">Import</button>
+      <div class="fld">
+        <label for="exp">Export the config to</label>
+        <input id="exp" type="text" placeholder="/path/to/export.json" autocomplete="off" spellcheck="false">
+      </div>
+      <button type="button" class="ctl-btn plain small" id="export">Export</button>
+    </div>
+  </section>
+
+  <form id="form" class="ctl-form" autocomplete="off">
+    <fieldset>
+      <legend>Model</legend>
+      <div class="ctl-grid" id="g-model"></div>
+    </fieldset>
+    <fieldset>
+      <legend>Sampling and reasoning</legend>
+      <div class="ctl-grid" id="g-sample"></div>
+    </fieldset>
+    <fieldset>
+      <legend>Server</legend>
+      <div class="ctl-grid" id="g-server"></div>
+    </fieldset>
+    <details class="ctl-adv" id="adv">
+      <summary>Advanced</summary>
+      <div class="inner">
+        <h3>Memory and cache</h3>
+        <div class="ctl-grid" id="g-mem"></div>
+        <h3>Drafting and prompt</h3>
+        <div class="ctl-grid" id="g-draft"></div>
+        <h3>Kept from the imported file</h3>
+        <div class="ctl-kept" id="kept"></div>
+      </div>
+    </details>
+  </form>
+
+  <details class="ctl-out" id="out">
+    <summary>Output <span class="dim" id="out-sum"></span></summary>
+    <div class="inner">
+      <div class="ctl-prog">
+        <span id="prog-t">the server is stopped</span>
+        <span class="pbar" id="prog-bar" hidden><i></i></span>
+      </div>
+      <div class="ctl-log" id="log" role="log" aria-live="off" tabindex="0"><span class="empty">No output yet.</span></div>
+      <div class="meta" id="meta"></div>
+    </div>
+  </details>
+</main>
+
+<footer class="tail ctl-sum">
+  <span class="sum">model <b id="s-model">none</b></span>
+  <span class="sum">gpu <b id="s-gpu">default</b></span>
+  <span class="sum">context <b id="s-ctx">default</b></span>
+  <span class="sum">endpoint <b id="s-end">-</b></span>
+  <span class="note" id="s-note" hidden></span>
+  <span class="grow"></span>
+  <button type="button" class="ctl-btn primary" id="start">Start Basalt</button>
+  <button type="button" class="ctl-btn danger" id="stop" disabled>Stop</button>
+</footer>
+
+</body>
+</html>

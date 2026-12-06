@@ -47,7 +47,7 @@ from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, eng
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
-                            exposed_without_key, lan_addresses, origins_of)
+                            exposed_without_key, lan_addresses, origins_of, url_host)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.service import Service, meminfo_mib  # noqa: E402
@@ -92,14 +92,6 @@ def grammar_entry(on: bool, cli: list[str], used: list[str]) -> tuple[bool, str]
     names = ("--grammar", "--no-grammar")
     origin = "cli" if any(w in names for w in cli) else "config" if any(w in names for w in used) else ""
     return (on, origin) if origin else None
-
-
-def url_host(host: str) -> str:
-    """Format a bind host for an http:// URL: map wildcard addresses to loopback and bracket IPv6 literals."""
-    here = "127.0.0.1" if host in ("0.0.0.0", "", "::") else host
-    if ":" in here and not (here.startswith("[") and here.endswith("]")):
-        return f"[{here}]"
-    return here
 
 
 def open_when_ready(svc, url, now=False, opener=None):

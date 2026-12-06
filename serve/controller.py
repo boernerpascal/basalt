@@ -1,0 +1,855 @@
+"""The local control panel: a page on this PC only that configures a model pack, saves it as a profile and starts
+and stops `basalt serve`.
+
+    bin/basalt controller [--python PY] [--port 8090] [--data-dir DIR] [--engine-bin BIN] [--open]
+    python -m serve.controller [--port 8090] ...
+
+The panel never runs a shell command, never uploads a model and never touches a process it did not start: it reads
+the config file the user names, resolves relative paths the way Basalt does, validates the result with Basalt's own
+parser, and starts `bin/basalt serve --config FILE` as a child process. The managed server stops with the
+controller (a graceful stop first; serve/engine/lifeline.py ends it from the kernel's side however the controller
+ends). It listens on a loopback address only, answers no cross-origin page, and holds no API key: a config with an
+api-key is refused by Basalt's own parser, and an authenticated server is started outside the panel.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import parse_qs
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+if sys.version_info < (3, 12):
+    print("[controller] error: Python 3.12 or newer is required", file=sys.stderr)
+    raise SystemExit(2)
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
+from serve import ROOT  # noqa: E402
+from serve.config import CONFIG_PATHS, build_parser, load_config_file, parse_settings, read_config  # noqa: E402
+from serve.engine import lifeline  # noqa: E402
+from serve.engine.modelfile import sampling_defaults  # noqa: E402
+from serve.engine.vision import check_gpu  # noqa: E402
+from serve.models import dialect_for  # noqa: E402
+from serve.security import (LOOPBACK_NAMES, host_allowed, host_name, host_names_for, loopback_peer, peer_of,  # noqa: E402
+                            url_host)
+from serve.util.logbuf import LogBuffer  # noqa: E402
+from model_file import ModelFile  # noqa: E402
+
+DEFAULT_PORT = 8090                  # the panel's own port; the server the panel starts defaults to 8080
+STOP_GRACE_S = 60.0                  # a graceful stop of the managed server; past it the process is ended
+HEALTH_EVERY_S = 1.0                 # how often the panel asks the managed server's /health
+BODY_MAX = 64 << 10                  # the largest request body the panel reads (Basalt's control routes use the same)
+IMPORT_MAX = 1 << 20                 # the largest config file an import or a profile read accepts
+WINDOWS = os.name == "nt"
+PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+STATES = ("stopped", "starting", "loading", "ready", "stopping", "failed")
+
+
+def say(text: str) -> None:
+    print(f"[controller] {text}", flush=True)
+
+
+def data_dir_of(arg: str | None) -> Path:
+    """Where profiles and run configs live: --data-dir, else this PC's per-user data folder."""
+    if arg:
+        return Path(arg).expanduser().resolve()
+    if WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "Basalt" / "controller"
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "basalt" / "controller"
+
+
+def engine_bin_of(arg: str | None) -> str:
+    """The Basalt executable the panel starts: --engine-bin, else bin/basalt beside serve/ (with Windows' suffix)."""
+    if arg:
+        return str(Path(arg).expanduser())
+    return str(ROOT / "bin" / ("basalt.exe" if WINDOWS else "basalt"))
+
+
+def profile_path(data_dir: Path, name) -> Path:
+    """The profile file of `name` under `data_dir`; ValueError for a name that is not a plain file name."""
+    if not isinstance(name, str) or not PROFILE_NAME.fullmatch(name) or name.split(".")[0].upper() in RESERVED_NAMES:
+        raise ValueError(f"{name!r} is not a profile name: 1..64 letters, digits, dots, dashes or underscores, "
+                         "starting with a letter or digit")
+    return data_dir / "profiles" / f"{name}.json"
+
+
+def resolve_paths(cfg: dict, base: Path) -> list[str]:
+    """The config's path entries (model, tokenizer, image-dir) made absolute against `base`, Basalt's own rule for a
+    config file's directory; the notes say what changed. A path is left as written when it is already absolute."""
+    notes = []
+    models = cfg.get("models")
+    sections: list[tuple[str, dict]] = [("server", cfg.get("server") or {})]
+    if isinstance(models, list):
+        sections += [(f"models[{i}]", e) for i, e in enumerate(models) if isinstance(e, dict)]
+    for where, section in sections:
+        if not isinstance(section, dict):
+            continue
+        for key in list(section):
+            name = str(key).strip().lower().replace("_", "-").removeprefix("--")
+            if name not in CONFIG_PATHS:
+                continue
+            value = section[key]
+            items = value if isinstance(value, list) else [value]
+            out = []
+            for item in items:
+                if not isinstance(item, str) or not item.strip():
+                    out.append(item)
+                    continue
+                expanded = os.path.expanduser(item)
+                if os.path.isabs(expanded):
+                    out.append(expanded)
+                    continue
+                real = str((base / expanded))
+                out.append(real)
+                notes.append(f"{where}.{key}: {item} -> {real} (relative paths are resolved against {base})")
+            section[key] = out if isinstance(value, list) else out[0]
+    return notes
+
+
+def read_json_file(path: str | Path, limit: int = IMPORT_MAX) -> dict:
+    """A JSON object from `path`; ValueError with an actionable message for a missing, large, unreadable or
+    non-object file."""
+    p = Path(path).expanduser()
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        raise ValueError(f"cannot read {p}: {e.strerror or e}") from None
+    if size > limit:
+        raise ValueError(f"{p} is {size} bytes; a config file is small (the limit is {limit})")
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError(f"cannot read {p}: {e}") from None
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{p}: not valid JSON: {e}") from None
+    if not isinstance(raw, dict):
+        raise ValueError(f"{p}: expected a JSON object like {{\"version\": 2, \"server\": {{...}}, \"models\": [...]}}")
+    return raw
+
+
+def write_json_file(path: Path, obj: dict, *, overwrite: bool = False) -> None:
+    """`obj` as UTF-8 JSON to `path`, its parents made; FileExistsError unless `overwrite`."""
+    if path.exists() and not overwrite:
+        raise FileExistsError(str(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+_parser = None
+
+
+def config_parser():
+    global _parser
+    if _parser is None:
+        _parser = build_parser()
+    return _parser
+
+
+def validate_config(cfg, runs_dir: Path) -> list[str]:
+    """Basalt's own checks on a config the panel would write and start, as messages: the parser's (read_config, then
+    load_config_file and the parse the server runs over each entry, so every option value, range and block rule
+    Basalt applies), the GPU rules the server checks at start, and the model files' presence. Empty when the config
+    can start."""
+    if not isinstance(cfg, dict):
+        return ["send the config as a JSON object"]
+    errors: list[str] = []
+    check = runs_dir / f".check-{os.getpid()}-{threading.get_ident()}.json"
+    try:
+        write_json_file(check, cfg, overwrite=True)
+        ap = config_parser()
+        parsed = load_config_file(str(check), ap)
+        spoken = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(spoken):
+                for entry in parsed.models:
+                    parse_settings(ap, [], parsed.server_argv, entry.argv, [*entry.shared_words, *entry.own_words])
+        except SystemExit as e:                           # argparse answered on stderr in Basalt's own words
+            lines = [x for x in spoken.getvalue().splitlines() if "error: " in x]
+            errors.append(lines[-1].split("error: ", 1)[1] if lines else f"Basalt refused the config (exit {e.code})")
+    except ValueError as e:
+        errors.append(str(e))
+    except OSError as e:
+        errors.append(f"cannot check the config: {e}")
+    finally:
+        check.unlink(missing_ok=True)
+    if not errors:
+        entries = cfg.get("models") or []
+        entry = entries[0] if entries and isinstance(entries[0], dict) else {}
+        try:
+            check_gpu(entry.get("gpu"), entry.get("gpu-mode"), entry.get("gpu-share"))
+        except ValueError as e:
+            errors.append(str(e))
+        # the server reads no model file under --mock-engine with a config; the panel does not refuse one either
+        mock = bool((cfg.get("server") or {}).get("mock-engine")) if isinstance(cfg.get("server"), dict) else False
+        for i, e in enumerate(entries if isinstance(entries, list) else []):
+            if mock:
+                break
+            model = e.get("model") if isinstance(e, dict) else None
+            if not isinstance(model, str) or not model:
+                continue
+            where = f"models[{i}]"
+            if os.path.isdir(model):
+                errors.append(f"{where}: {model} is a directory, not a model file")
+            elif not os.path.exists(model):
+                errors.append(f"{where}: file not found: {model}")
+            else:
+                try:
+                    with open(model, "rb"):
+                        pass
+                except OSError as e:
+                    errors.append(f"{where}: can't read {model}: {e.strerror or e}")
+    return errors
+
+
+def port_free(host: str, port) -> bool:
+    """Whether (host, port) can be bound now. A port that answers is someone else's: the panel never touches it."""
+    try:
+        number = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not 1 <= number <= 65535:
+        return False
+    family = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.bind((host or "", number))
+        return True
+    except OSError:
+        return False
+
+
+def model_info(path_str) -> dict:
+    """What the panel's form needs from a model file, read from its header alone: name, architecture, whether it has a
+    vision projector and which vision modes its model family takes, and its sampling defaults. Errors are the
+    message; nothing outside the named file is read."""
+    out: dict = {"path": str(path_str), "exists": False, "is_dir": False, "error": None}
+    try:
+        p = Path(str(path_str)).expanduser()
+        out["exists"] = p.exists()
+        out["is_dir"] = p.is_dir()
+        if out["is_dir"]:
+            out["error"] = f"{p} is a directory, not a model file"
+            return out
+        if not out["exists"]:
+            out["error"] = f"file not found: {p}"
+            return out
+        out["size"] = p.stat().st_size
+        mf = ModelFile(str(p))
+        meta = json.loads(mf.read("meta"))
+        arch = (meta.get("gguf_kv") or {}).get("general.architecture")
+        dialect = dialect_for(arch)
+        out.update(name=meta.get("name") or None, arch=arch,
+                   vision={"projector": "vision/mmproj" in mf.sections, "engine_only": dialect.in_engine_vision},
+                   sampling=sampling_defaults(meta))
+    except (OSError, ValueError, KeyError, json.JSONDecodeError, struct.error) as e:
+        out["error"] = str(e) or f"cannot read {path_str}: {type(e).__name__}"
+    return out
+
+
+class ManagedServer:
+    """The `basalt serve` process the panel started: its state, its bounded log and the stop sequence. Only this
+    class's own child is ever signalled; a process that merely holds the server's port is left alone."""
+
+    def __init__(self, logs: LogBuffer, engine_bin: str):
+        self.logs = logs
+        self.engine_bin = engine_bin
+        self.lock = threading.RLock()          # start() holds it across busy(), which takes it too
+        self.proc: subprocess.Popen | None = None
+        self.state = "stopped"
+        self.exit_code: int | None = None
+        self.error = ""
+        self.cfg: dict | None = None          # the config the running server was started with
+        self.name = ""
+        self.host = "127.0.0.1"
+        self.port = 0
+        self.load: dict = {}
+        self.started_at = 0.0
+        self._loaded_seen = False
+        self._stop_requested = False
+        self._stopping = False
+
+    # --- state -------------------------------------------------------------------
+    def snapshot(self) -> dict:
+        with self.lock:
+            proc, state = self.proc, self.state
+            alive = proc is not None and proc.poll() is None
+            return {"state": state, "pid": proc.pid if alive else None, "name": self.name,
+                    "host": self.host, "port": self.port, "exit_code": self.exit_code, "error": self.error,
+                    "load": dict(self.load), "started_at": self.started_at, "running_config": self.cfg}
+
+    def busy(self) -> bool:
+        with self.lock:
+            return self.state in ("starting", "loading", "ready", "stopping")
+
+    # --- start -------------------------------------------------------------------
+    def start(self, cfg: dict, name: str, run_path: Path, *, spawn_argv=None) -> None:
+        """Validate nothing here (the controller did); write the run config and spawn it. OSError names what is
+        missing. `spawn_argv` replaces the command (the tests stand a fake server in for `basalt serve`)."""
+        with self.lock:
+            if self.busy():
+                raise RuntimeError(f"the server is {self.state}")
+            write_json_file(run_path, cfg, overwrite=True)
+            server = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
+            self.host = str(server.get("host") or "127.0.0.1")
+            self.port = int(server.get("port") or 8080)
+            self.cfg, self.name = cfg, name
+            self.state, self.error, self.exit_code = "starting", "", None
+            self.load, self._loaded_seen, self._stop_requested, self._stopping = {}, False, False, False
+            self.started_at = time.time()
+            argv = spawn_argv or [self.engine_bin, "serve", "--config", str(run_path)]
+            argv = [str(run_path) if a == "{config}" else a for a in argv]
+            self.proc = _popen_piped(argv)
+        threading.Thread(target=self._pump, daemon=True, name="server-output").start()
+        threading.Thread(target=self._monitor, daemon=True, name="server-monitor").start()
+
+    def _pump(self) -> None:
+        """The child's output into the bounded log; it never blocks the child and never echoes to the panel's own
+        stdout (a full pipe there would stall this reader and, with it, the child)."""
+        proc = self.proc
+        if proc is None or proc.stdout is None:
+            return
+        stream = proc.stdout
+        try:
+            for raw in iter(stream.readline, b""):
+                self.logs.add("server", raw.decode("utf-8", "replace"))
+        except (OSError, ValueError):
+            pass
+
+    def _probe(self, host: str, port: int) -> dict | None:
+        url = f"http://{url_host(host)}:{port}/health"
+        try:
+            with urllib.request.urlopen(url, timeout=2) as r:
+                return json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:               # the server answers, still starting up
+            try:
+                return json.loads(e.read().decode("utf-8", "replace"))
+            except (OSError, ValueError):
+                return {"status": "starting"}
+        except (OSError, ValueError):
+            return None
+
+    def _monitor(self) -> None:
+        """The process's real state, from the process and its /health: starting until the page answers, loading
+        while the first weights load, ready once; a child that ends on its own failed, one the panel stopped did
+        not. A monitor whose process a later start has replaced goes quiet."""
+        proc = self.proc
+        while proc is not None:
+            rc = proc.poll()
+            if rc is not None:
+                with self.lock:
+                    if self.proc is not proc:
+                        return
+                    if self._stop_requested:
+                        self.state = "stopped"
+                    else:
+                        self.state = "failed"
+                        self.error = f"the server ended on its own (exit status {rc})"
+                    self.exit_code = rc
+                return
+            with self.lock:
+                if self.proc is not proc:
+                    return
+                host, port = self.host, self.port
+            data = self._probe(host, port)
+            if data is not None:
+                with self.lock:
+                    if self.proc is not proc:
+                        return
+                    if data.get("status") == "starting":
+                        self.state = "starting"
+                    elif self._loaded_seen or data.get("loaded"):
+                        self._loaded_seen = True
+                        self.state = "ready"
+                    else:
+                        self.state = "loading"
+                        self.load = {"percent": data.get("percent"), "model": data.get("model")}
+            time.sleep(HEALTH_EVERY_S)
+
+    # --- stop --------------------------------------------------------------------
+    def _signal_stop(self, grace: float) -> None:
+        """End the child: its own graceful path first (SIGTERM, or a console Ctrl+C where that exists), then the
+        process ended. The engine dies with the server either way (serve/engine/lifeline.py)."""
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            if os.name == "nt":
+                try:
+                    proc.send_signal(signal.CTRL_C_EVENT)
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                    return
+                except subprocess.TimeoutExpired:
+                    pass
+                proc.terminate()
+            else:
+                proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=grace)
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+
+    def stop(self) -> str:
+        """Ask the running server to stop, in the background: "stopping" at once, the state follows in _monitor.
+        RuntimeError when nothing runs or a stop is already under way."""
+        with self.lock:
+            if self.proc is None or (self.state in ("stopped", "failed") and self.proc.poll() is not None):
+                raise RuntimeError("the server is not running")
+            if self._stopping or self._stop_requested:
+                raise RuntimeError("the server is stopping")
+            self._stopping = True
+            self._stop_requested = True
+            self.state = "stopping"
+        threading.Thread(target=self._stop_worker, daemon=True, name="server-stop").start()
+        return "stopping"
+
+    def _stop_worker(self) -> None:
+        try:
+            self._signal_stop(STOP_GRACE_S)
+        finally:
+            with self.lock:
+                self._stopping = False
+                if self.proc is not None and self.proc.poll() is None:
+                    self.state = "failed"
+                    self.error = "the server did not end"
+                else:
+                    if self.proc is not None:
+                        self.exit_code = self.proc.poll()
+                    if self.state == "stopping":
+                        self.state = "stopped"
+
+    def stop_sync(self, grace: float = STOP_GRACE_S) -> None:
+        """The controller's own exit: the same stop, waited for."""
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                return
+            self._stop_requested = True
+            self.state = "stopping"
+        self._signal_stop(grace)
+        with self.lock:
+            if self.state == "stopping":
+                self.state = "stopped"
+
+
+def _popen_piped(argv: list[str]) -> subprocess.Popen:
+    """lifeline.popen with the child's output on pipes: the panel shows it, the terminal does not have to."""
+    return lifeline.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
+class Controller:
+    """What the page talks to: the profiles under the data dir, the managed server and its log."""
+
+    def __init__(self, host: str, port: int, data_dir: Path, engine_bin: str):
+        self.host, self.port = host, port
+        self.data_dir = data_dir
+        self.engine_bin = engine_bin
+        (data_dir / "profiles").mkdir(parents=True, exist_ok=True)
+        (data_dir / "runs").mkdir(parents=True, exist_ok=True)
+        self.logs = LogBuffer()
+        self.managed = ManagedServer(self.logs, engine_bin)
+        self.host_names = host_names_for(host)
+        self.lock = threading.Lock()
+
+    def run_path(self, name: str) -> Path:
+        return self.data_dir / "runs" / f"{name}.json"
+
+    def state(self) -> dict:
+        snap = self.managed.snapshot()
+        host, port = snap["host"], snap["port"]
+        return {**snap,
+                "endpoint": f"http://{url_host(host)}:{port}/" if port else None,
+                "engine_bin": self.engine_bin, "engine_bin_found": os.path.exists(self.engine_bin),
+                "data_dir": str(self.data_dir), "controller_port": self.port}
+
+    def profiles(self) -> list[dict]:
+        out = []
+        directory = self.data_dir / "profiles"
+        for f in sorted(directory.glob("*.json")) if directory.is_dir() else []:
+            item = {"name": f.stem}
+            try:
+                cfg = read_json_file(f)
+                entry = (cfg.get("models") or [{}])[0]
+                server = cfg.get("server") or {}
+                item.update(model=entry.get("model"), alias=entry.get("alias"), host=server.get("host", "127.0.0.1"),
+                            port=server.get("port", 8080))
+            except ValueError as e:
+                item["error"] = str(e)
+            try:
+                item["mtime"] = f.stat().st_mtime
+            except OSError:
+                pass
+            out.append(item)
+        return out
+
+    def load_profile(self, name) -> dict:
+        cfg = read_json_file(profile_path(self.data_dir, name))
+        read_config(str(profile_path(self.data_dir, name)))       # Basalt's own format and version checks
+        return cfg
+
+    def save_profile(self, name, cfg) -> Path:
+        path = profile_path(self.data_dir, name)
+        write_json_file(path, cfg, overwrite=True)
+        return path
+
+    def delete_profile(self, name) -> Path:
+        path = profile_path(self.data_dir, name)
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        path.unlink()
+        return path
+
+    def start(self, cfg, name: str, *, spawn_argv=None) -> None:
+        """Validate, then start the managed server on the config. ValueError carries the panel's messages (Basalt's
+        own where they exist); RuntimeError the state's."""
+        errors = validate_config(cfg, self.data_dir / "runs")
+        if not errors:
+            server = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
+            host, port = str(server.get("host") or "127.0.0.1"), server.get("port")
+            if isinstance(port, int) and not isinstance(port, bool) and port == self.port:
+                errors.append(f"port {port} is the controller's own port; the server needs another")
+            elif not port_free(host if host not in ("0.0.0.0", "") else "", port):
+                errors.append(f"port {port} on {host} is already in use; it is not necessarily Basalt, and the "
+                              "controller does not touch a process it did not start (change the port in the config)")
+            if not os.path.exists(self.engine_bin) and spawn_argv is None:
+                errors.append(f"the engine binary is missing: {self.engine_bin} (build Basalt first, or pass "
+                              "--engine-bin to the controller)")
+        if errors:
+            raise ValueError("\n".join(errors))
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", name or "current")[:64] or "current"
+        self.managed.start(cfg, safe, self.run_path(safe), spawn_argv=spawn_argv)
+
+    def stop(self) -> str:
+        return self.managed.stop()
+
+
+def make_handler(ctrl: Controller):
+    """The panel's routes: the page and its static files, then the JSON API. Every answer carries no-store, no
+    framing and no CORS; every mutation needs a loopback peer, a JSON body and this page's own origin."""
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "basalt-controller"
+
+        def log_message(self, fmt, *args):
+            pass                                        # the page's state carries the news; no request log
+
+        def end_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; "
+                             "font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+            super().end_headers()
+
+        def _json(self, code, obj, headers=None) -> None:
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _file(self, path: Path, ctype: str, cache: str = "no-cache") -> None:
+            body = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", cache)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _is_json(self) -> bool:
+            return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"
+
+        def _guard(self, mutate: bool) -> bool:
+            """Host first (a rebinding page carries its own site's name), then, for a mutation, a loopback peer, a
+            JSON body and this page's own origin: no other web page, whatever its host, reaches the API."""
+            host = self.headers.get("Host") or ""
+            if not host_allowed(host, ctrl.host_names):
+                self._json(403, {"error": {"message": f"the controller answers to this PC only (Host {host!r})"}})
+                return False
+            if not mutate:
+                return True
+            if not loopback_peer(peer_of(self.client_address)):
+                self._json(403, {"error": {"message": "the controller is a local control surface: this PC only"}})
+                return False
+            if not self._is_json():
+                self._json(415, {"error": {"message": "send application/json"}})
+                return False
+            origin = (self.headers.get("Origin") or "").strip().rstrip("/")
+            if origin and origin.lower() != f"http://{host.strip().lower()}":
+                self._json(403, {"error": {"message": f"{origin} may not control the server from another page"}})
+                return False
+            return True
+
+        def _body(self) -> dict:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length > BODY_MAX:
+                raise ValueError(f"the body is over {BODY_MAX} bytes")
+            raw = self.rfile.read(length) if length else b""
+            obj = json.loads(raw or b"{}")
+            if not isinstance(obj, dict):
+                raise ValueError("send a JSON object")
+            return obj
+
+        def do_GET(self):
+            path, query = _split(self.path)
+            if not self._guard(False):
+                return
+            try:
+                if path == "":
+                    return self._file(ROOT / "serve" / "web" / "controller.html", "text/html; charset=utf-8")
+                if path.startswith("/web/"):
+                    return self._static(path[len("/web/"):], {".css": "text/css; charset=utf-8",
+                                                              ".js": "text/javascript; charset=utf-8",
+                                                              ".svg": "image/svg+xml", ".png": "image/png"})
+                if path.startswith("/fonts/"):
+                    return self._static(path[len("/fonts/"):], {".woff2": "font/woff2"}, cache="max-age=86400",
+                                        base=ROOT / "serve" / "web" / "fonts")
+                if path == "/api/state":
+                    return self._json(200, ctrl.state())
+                if path == "/api/profiles":
+                    return self._json(200, {"profiles": ctrl.profiles()})
+                if path == "/api/profile":
+                    name = _query(query).get("name", [""])[0]
+                    try:
+                        return self._json(200, {"config": ctrl.load_profile(name)})
+                    except ValueError as e:
+                        return self._json(404, {"error": {"message": str(e)}})
+                if path == "/api/logs":
+                    q = _query(query)
+                    after = int(q.get("after", ["0"])[0] or 0)
+                    limit = min(500, max(0, int(q.get("limit", ["200"])[0] or 200)))
+                    lines, last = ctrl.logs.since(after, limit)
+                    return self._json(200, {"lines": lines, "last": last})
+                if path == "/api/model-info":
+                    target = _query(query).get("path", [""])[0]
+                    if not target.strip():
+                        return self._json(400, {"error": {"message": "name the model file with ?path="}})
+                    return self._json(200, model_info(target))
+                return self._json(404, {"error": {"message": "not found"}})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:                                    # the panel goes on; the page sees the error
+                ctrl.logs.add("controller", f"error: {type(e).__name__}: {e}")
+                self._json(500, {"error": {"message": f"{type(e).__name__}: {e}"}})
+
+        def _static(self, name: str, types: dict, cache: str = "no-cache", base: Path | None = None):
+            if "/" in name or "\\" in name or name.startswith("."):
+                return self._json(404, {"error": {"message": "not found"}})
+            f = (base or ROOT / "serve" / "web") / name
+            ext = os.path.splitext(name)[1]
+            if ext not in types or not f.is_file():
+                return self._json(404, {"error": {"message": "not found"}})
+            return self._file(f, types[ext], cache)
+
+        def do_POST(self):
+            path, _ = _split(self.path)
+            if not self._guard(True):
+                return
+            try:
+                req = self._body()
+                if path == "/api/profiles":
+                    name, cfg = req.get("name"), req.get("config")
+                    errors = validate_config(cfg, ctrl.data_dir / "runs") if isinstance(cfg, dict) \
+                        else ["send {\"name\": ..., \"config\": {...}}"]
+                    if errors:
+                        return self._json(400, {"errors": errors})
+                    try:
+                        path_saved = ctrl.save_profile(name, cfg)
+                    except ValueError as e:
+                        return self._json(400, {"errors": [str(e)]})
+                    return self._json(200, {"saved": str(path_saved)})
+                if path == "/api/start":
+                    cfg = req.get("config")
+                    try:
+                        ctrl.start(cfg, str(req.get("name") or ""))
+                    except ValueError as e:
+                        return self._json(400, {"errors": str(e).split("\n")})
+                    except RuntimeError as e:
+                        return self._json(409, {"error": {"message": str(e)}})
+                    except OSError as e:
+                        return self._json(400, {"errors": [f"cannot start the server: {e}"]})
+                    return self._json(200, {"status": ctrl.state()})
+                if path == "/api/stop":
+                    try:
+                        return self._json(200, {"status": ctrl.stop()})
+                    except RuntimeError as e:
+                        return self._json(409, {"error": {"message": str(e)}})
+                if path == "/api/config/import":
+                    target = req.get("path")
+                    if not isinstance(target, str) or not target.strip():
+                        return self._json(400, {"errors": ["name the config file to import with \"path\""]})
+                    p = Path(target.strip()).expanduser()
+                    cfg = read_json_file(p)
+                    base = p.resolve().parent
+                    notes = resolve_paths(cfg, base)
+                    errors = validate_config(cfg, ctrl.data_dir / "runs")
+                    if errors:
+                        return self._json(400, {"errors": errors})
+                    return self._json(200, {"config": cfg, "notes": notes})
+                if path == "/api/config/export":
+                    cfg, target = req.get("config"), req.get("path")
+                    if not isinstance(cfg, dict):
+                        return self._json(400, {"errors": ["send {\"path\": ..., \"config\": {...}}"]})
+                    errors = validate_config(cfg, ctrl.data_dir / "runs")
+                    if errors:
+                        return self._json(400, {"errors": errors})
+                    if not isinstance(target, str) or not target.strip().lower().endswith(".json"):
+                        return self._json(400, {"errors": ["the export path must end in .json"]})
+                    out = Path(target.strip()).expanduser()
+                    try:
+                        write_json_file(out, cfg, overwrite=bool(req.get("overwrite")))
+                    except FileExistsError:
+                        return self._json(409, {"error": {"message": f"{out} exists; send \"overwrite\": true to "
+                                                                     "replace it"}})
+                    except OSError as e:
+                        return self._json(400, {"errors": [f"cannot write {out}: {e}"]})
+                    return self._json(200, {"exported": str(out)})
+                return self._json(404, {"error": {"message": "not found"}})
+            except ValueError as e:
+                return self._json(400, {"errors": [str(e)]})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                ctrl.logs.add("controller", f"error: {type(e).__name__}: {e}")
+                self._json(500, {"error": {"message": f"{type(e).__name__}: {e}"}})
+
+        def do_DELETE(self):
+            path, query = _split(self.path)
+            if not self._guard(True):
+                return
+            try:
+                if path == "/api/profiles":
+                    name = _query(query).get("name", [""])[0]
+                    try:
+                        ctrl.delete_profile(name)
+                    except ValueError as e:
+                        return self._json(400, {"errors": [str(e)]})
+                    except FileNotFoundError:
+                        return self._json(404, {"error": {"message": f"no profile {name!r}"}})
+                    return self._json(200, {"deleted": name})
+                return self._json(404, {"error": {"message": "not found"}})
+            except ValueError as e:
+                return self._json(400, {"errors": [str(e)]})
+
+    return Handler
+
+
+def _split(target: str) -> tuple[str, str]:
+    path, _, query = target.partition("?")
+    return path.rstrip("/"), query
+
+
+def _query(query: str) -> dict:
+    return parse_qs(query)
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"              # as the model server's: Windows keeps SO_EXCLUSIVEADDRUSE
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
+def build_parser_ap() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="basalt controller", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
+    ap.add_argument("--host", default="127.0.0.1", metavar="ADDR",
+                    help="the loopback address to listen on (127.0.0.1, localhost or ::1; the panel is a local "
+                         "control surface and binds no other address)")
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT, metavar="PORT",
+                    help=f"the panel's own TCP port (default {DEFAULT_PORT}); the server it starts takes its own "
+                         "port from the config")
+    ap.add_argument("--data-dir", metavar="DIR",
+                    help="where profiles and run configs live (default: this PC's per-user data folder, "
+                         "~/.local/share/basalt/controller on Linux, %%LOCALAPPDATA%%\\Basalt\\controller on Windows)")
+    ap.add_argument("--engine-bin", metavar="BIN",
+                    help="the Basalt executable to start (default: bin/basalt beside serve/)")
+    ap.add_argument("--open", action="store_true", help="open the panel in the browser once it listens")
+    return ap
+
+
+def main(argv=None) -> int:
+    a = build_parser_ap().parse_args(argv)
+    name = host_name(a.host)
+    if name not in LOOPBACK_NAMES or a.host in ("0.0.0.0", "::"):
+        print(f"[controller] error: --host {a.host} is not a loopback address: the controller is a local control "
+              "surface and listens on this PC only (127.0.0.1, localhost or ::1)", file=sys.stderr)
+        return 2
+    data_dir = data_dir_of(a.data_dir)
+    engine_bin = engine_bin_of(a.engine_bin)
+    ctrl = Controller(a.host, a.port, data_dir, engine_bin)
+    try:
+        httpd = Server((a.host, a.port), make_handler(ctrl))
+    except OSError as e:
+        print(f"[controller] error: cannot listen on {a.host}:{a.port}: {e.strerror or e} "
+              "(another program holds the port, or pass --port)", file=sys.stderr)
+        return 2
+    say(f"listening on http://{url_host(a.host)}:{a.port}/")
+    say(f"profiles: {data_dir / 'profiles'}")
+    if os.path.exists(engine_bin):
+        say(f"engine: {engine_bin}")
+    else:
+        say(f"warning: the engine binary is missing ({engine_bin}); build Basalt first (docs/building.md) "
+            "or pass --engine-bin")
+    say("the server it starts stops with the controller")
+    if a.open:
+        import webbrowser
+        webbrowser.open(f"http://{url_host(a.host)}:{a.port}/")
+
+    def on_signal(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise KeyboardInterrupt
+    try:
+        signal.signal(signal.SIGTERM, on_signal)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    except (ValueError, OSError, AttributeError):
+        pass
+    import atexit
+    atexit.register(ctrl.managed.stop_sync)
+    try:
+        httpd.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ctrl.managed.stop_sync()
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

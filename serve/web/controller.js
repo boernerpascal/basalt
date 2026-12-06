@@ -569,6 +569,7 @@ function renderState(st) {
   if (live) $("#dash").href = st.endpoint;
   $("#where").textContent = st.controller_port ? `127.0.0.1:${st.controller_port}` : "";
   const meta = [];
+  if (st.endpoint) meta.push(`API: ${st.endpoint}v1`);
   if (st.engine_bin) meta.push(`engine: ${st.engine_bin}${st.engine_bin_found ? "" : " (missing: build Basalt first)"}`);
   if (st.data_dir) meta.push(`profiles: ${st.data_dir}`);
   if (s === "failed" && st.error) meta.push(st.error);

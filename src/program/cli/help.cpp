@@ -13,7 +13,7 @@ void usage() {
                  "    for --model); --python defaults to .venv/bin/python in the source tree, else python3; the other\n"
                  "    arguments go to the server.  It runs in the source tree; --model and --config paths are made absolute.\n"
                  "basalt controller [--python PY] [controller args...]\n"
-                 "    runs the local control panel (serve/controller.py): a page on this PC only (--port, default 8090)\n"
+                 "    runs the local control panel (serve/controller.py): a page on this PC only (--port, default 8080)\n"
                  "    that picks a model pack, saves it as a profile, configures it and starts and stops `basalt serve`.\n"
                  "    It prints the address when it starts; the other arguments go to the controller.  It runs in the\n"
                  "    source tree, like `serve`.\n"

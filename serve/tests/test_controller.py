@@ -1,0 +1,532 @@
+"""The control panel: profile names and the data dir, config import/export and preservation, validation with
+Basalt's own errors, the managed server's lifecycle over a stand-in process, and the panel's guards.
+
+The lifecycle tests stand a fake server (serve/tests/fixtures/fake_basalt.py) in for `basalt serve` through the
+spawn argv, so no model and no GPU are needed; the HTTP tests drive the real handler over a loopback socket."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve import controller as ctl  # noqa: E402
+from serve.util.logbuf import LogBuffer  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+FAKE = str(ROOT / "serve" / "tests" / "fixtures" / "fake_basalt.py")
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_for(fn, what, timeout=15.0, step=0.1):
+    """Poll fn() until it returns something truthy, or fail with what; the states move on their own clocks."""
+    end = time.time() + timeout
+    while time.time() < end:
+        got = fn()
+        if got:
+            return got
+        time.sleep(step)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def make_cfg(model: str, port: int, load: float = 0.3, **entry) -> dict:
+    cfg = {"version": 2, "models": [{"model": model, **entry}],
+           "engine": {"fake-load-seconds": load}, "server": {"host": "127.0.0.1", "port": port}}
+    return cfg
+
+
+class Panel:
+    """A controller and its HTTP server on a free loopback port, for the tests that drive the API."""
+
+    def __init__(self, tmp: Path, engine_bin: str = "/nonexistent/basalt"):
+        self.port = free_port()
+        self.ctl = ctl.Controller("127.0.0.1", self.port, tmp / "data", engine_bin)
+        self.httpd = ctl.Server(("127.0.0.1", self.port), ctl.make_handler(self.ctl))
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def request(self, method: str, path: str, body=None, headers=None) -> tuple[int, dict | str, http.client.HTTPResponse]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        head = {}
+        if method != "GET":
+            head["Content-Type"] = "application/json"      # the guard wants it on every mutation, DELETE included
+        head.update(headers or {})
+        data = json.dumps(body).encode() if body is not None else None
+        conn.request(method, path, body=data, headers=head)
+        r = conn.getresponse()
+        raw = r.read()
+        conn.close()
+        try:
+            obj = json.loads(raw) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            obj = raw.decode("utf-8", "replace")
+        return r.status, obj, r
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.ctl.managed.stop_sync(grace=5)
+
+
+class NamesAndDirs(unittest.TestCase):
+    def test_profile_names(self):
+        ok = ("profile", "my.profile-1_x", "A", "x" * 64)
+        for name in ok:
+            p = ctl.profile_path(Path("/tmp/data"), name)
+            self.assertEqual(p, Path("/tmp/data/profiles") / f"{name}.json")
+        bad = ("", "../evil", "a/b", "a\\b", ".hidden", "CON", "com1", "LPT9", "x" * 65, None, 7, "na me")
+        for name in bad:
+            with self.assertRaises(ValueError, msg=repr(name)):
+                ctl.profile_path(Path("/tmp/data"), name)
+
+    def test_data_dir_default(self):
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/xdg"}, clear=False):
+            self.assertEqual(ctl.data_dir_of(None), Path("/xdg/basalt/controller"))
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": "/appdata"}, clear=False), mock.patch.object(ctl, "WINDOWS", True):
+            self.assertEqual(str(ctl.data_dir_of(None)), str(Path("/appdata/Basalt/controller")))
+        self.assertEqual(ctl.data_dir_of("/given/dir"), Path("/given/dir"))
+
+    def test_engine_bin_default(self):
+        self.assertEqual(ctl.engine_bin_of("/given/bin"), "/given/bin")
+        self.assertTrue(ctl.engine_bin_of(None).startswith(str(ROOT)))
+
+
+class PathResolution(unittest.TestCase):
+    def test_relative_paths_resolve_against_the_file(self):
+        cfg = {"version": 2,
+               "models": [{"model": "packs/m.basalt", "tokenizer": "tok"}],
+               "server": {"image-dir": ["imgs"]}}
+        notes = ctl.resolve_paths(cfg, Path("/base/dir"))
+        self.assertEqual(cfg["models"][0]["model"], "/base/dir/packs/m.basalt")
+        self.assertEqual(cfg["models"][0]["tokenizer"], "/base/dir/tok")
+        self.assertEqual(cfg["server"]["image-dir"], ["/base/dir/imgs"])
+        self.assertEqual(len(notes), 3)
+
+    def test_absolute_and_home_paths_stay(self):
+        cfg = {"version": 2, "models": [{"model": "/abs/m.basalt", "tokenizer": "~/tok"}]}
+        ctl.resolve_paths(cfg, Path("/base"))
+        self.assertEqual(cfg["models"][0]["model"], "/abs/m.basalt")
+        self.assertTrue(cfg["models"][0]["tokenizer"].endswith("tok"))
+        self.assertNotIn("~", cfg["models"][0]["tokenizer"])
+
+
+class RoundTrip(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "packs").mkdir()
+        (self.dir / "packs" / "m.basalt").write_bytes(b"\x00" * 16)
+        self.runs = self.dir / "runs"
+        self.runs.mkdir()
+
+    def test_import_edit_export_keeps_everything(self):
+        """A v2 config with a relative model path and settings the form does not edit: import resolves the path,
+        an edit changes only that field, and the export stays a valid config with the rest kept."""
+        source = {"version": 2,
+                  "models": [{"model": "packs/m.basalt", "alias": "qwen", "kv": "int8", "seed": 7,
+                              "video-max-tokens": 12288}],
+                  "engine": {"spec": 8, "prefill": "auto", "prompt-cache": 6, "stall-seconds": 90},
+                  "server": {"host": "127.0.0.1", "port": 8080}}
+        path = self.dir / "imported.json"
+        path.write_text(json.dumps(source))
+        cfg = ctl.read_json_file(path)
+        ctl.resolve_paths(cfg, path.parent)
+        self.assertEqual(ctl.validate_config(cfg, self.runs), [])
+        self.assertEqual(cfg["models"][0]["model"], str(self.dir / "packs" / "m.basalt"))
+        cfg["models"][0]["max-context"] = 65536               # the edit
+        del cfg["models"][0]["alias"]
+        out = self.dir / "elsewhere" / "exported.json"
+        ctl.write_json_file(out, cfg)
+        back = ctl.read_json_file(out)
+        self.assertEqual(ctl.validate_config(back, self.runs), [])
+        self.assertEqual(back["models"][0]["max-context"], 65536)
+        self.assertNotIn("alias", back["models"][0])
+        self.assertEqual(back["models"][0]["seed"], 7)         # kept, the form does not edit it
+        self.assertEqual(back["models"][0]["video-max-tokens"], 12288)
+        self.assertEqual(back["engine"]["spec"], 8)
+        self.assertEqual(back["engine"]["stall-seconds"], 90)
+        self.assertEqual(back["server"]["port"], 8080)
+        self.assertEqual(back["models"][0]["model"], str(self.dir / "packs" / "m.basalt"))
+
+    def test_unsafe_round_trips_are_refused(self):
+        base = make_cfg(str(self.dir / "packs" / "m.basalt"), 8080)
+        unknown_top = {**base, "tuning": 1}
+        self.assertIn("unexpected key 'tuning'", ctl.validate_config(unknown_top, self.runs)[0])
+        keyed = json.loads(json.dumps(base))
+        keyed["server"]["api-key"] = "s3cret"
+        self.assertIn("api-key", ctl.validate_config(keyed, self.runs)[0])
+        old = {"version": 1, "models": [{"model": "m.basalt"}]}
+        p = self.dir / "old.json"
+        p.write_text(json.dumps(old))
+        with self.assertRaises(ValueError) as cm:
+            ctl.read_config(str(p))
+        self.assertIn("upgrade", str(cm.exception))
+        not_json = self.dir / "broken.json"
+        not_json.write_text("{not json")
+        with self.assertRaises(ValueError) as cm:
+            ctl.read_json_file(not_json)
+        self.assertIn("not valid JSON", str(cm.exception))
+        with self.assertRaises(ValueError):
+            ctl.read_json_file(self.dir / "missing.json")
+
+    def test_export_writes_a_readable_file(self):
+        cfg = make_cfg(str(self.dir / "packs" / "m.basalt"), 8080)
+        out = self.dir / "out.json"
+        ctl.write_json_file(out, cfg)
+        self.assertEqual(ctl.read_json_file(out), cfg)
+        with self.assertRaises(FileExistsError):
+            ctl.write_json_file(out, cfg)
+        ctl.write_json_file(out, cfg, overwrite=True)
+
+
+class Validation(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "runs").mkdir()
+        (self.dir / "m.basalt").write_bytes(b"\x00" * 16)
+        self.model = str(self.dir / "m.basalt")
+
+    def test_a_run4_style_config_is_valid(self):
+        cfg = {"version": 2,
+               "models": [{"alias": "qwen4", "model": self.model, "gpu": "0", "kv": "int8",
+                           "max-context": 131072, "max-running": 1, "vision": "dynamic",
+                           "reasoning-budget-tokens": 131072, "reasoning-effort": "xhigh",
+                           "thinking-loop-tokens": 1024, "temperature": 1.0, "top-p": 0.95,
+                           "top-k": 20, "min-p": 0.0, "presence-penalty": 0.0, "repetition-penalty": 1.0}],
+               "engine": {"resident-experts": True, "spec": 8, "prefill": "auto", "prompt-cache": 6,
+                          "checkpoint-pool-mib": 2048, "vram-reserve-mib": 800, "ram-reserve-mib": 2048,
+                          "conversation-cache-mib": 2048, "conversation-cache-slots": 4},
+               "server": {"host": "127.0.0.1", "port": 8080}}
+        self.assertEqual(ctl.validate_config(cfg, self.dir / "runs"), [])
+
+    def test_basalts_own_errors_come_back(self):
+        def err(**entry):
+            return ctl.validate_config(make_cfg(self.model, 8080, **entry), self.dir / "runs")
+        self.assertIn("expected 1..64", err(**{"max-running": 99})[0])
+        self.assertIn("a number >= 0", err(**{"temperature": -1})[0])
+        self.assertIn("top_p", err(**{"top-p": 1.5})[0])
+        self.assertIn("vision", err(**{"vision": "bogus"})[0])
+        self.assertIn("reasoning-effort", err(**{"reasoning-effort": "ultra"})[0])
+        self.assertIn("whole number", err(**{"reasoning-budget-tokens": -1})[0])
+
+    def test_model_file_problems(self):
+        missing = ctl.validate_config(make_cfg(str(self.dir / "gone.basalt"), 8080), self.dir / "runs")
+        self.assertIn("file not found", missing[0])
+        dir_err = ctl.validate_config(make_cfg(str(self.dir), 8080), self.dir / "runs")
+        self.assertIn("is a directory", dir_err[0])
+
+    def test_gpu_rules(self):
+        err = ctl.validate_config(make_cfg(self.model, 8080, gpu="0,1"), self.dir / "runs")
+        self.assertIn("gpu-mode", err[0])
+        ok = ctl.validate_config(make_cfg(self.model, 8080, gpu="0,1", **{"gpu-mode": "peer"}), self.dir / "runs")
+        self.assertEqual(ok, [])
+        one = ctl.validate_config(make_cfg(self.model, 8080, **{"gpu-mode": "peer"}), self.dir / "runs")
+        self.assertIn("one card", one[0])
+
+    def test_port_free(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.listen(1)
+        self.addCleanup(s.close)
+        self.assertFalse(ctl.port_free("127.0.0.1", port))
+        self.assertTrue(ctl.port_free("127.0.0.1", free_port()))
+        self.assertFalse(ctl.port_free("127.0.0.1", 0))
+        self.assertFalse(ctl.port_free("127.0.0.1", "abc"))
+
+    def test_model_info_reads_only_the_header(self):
+        info = ctl.model_info(str(self.dir / "m.basalt"))
+        self.assertTrue(info["exists"])
+        self.assertIsNotNone(info["error"])          # not a .basalt file: the message says so
+        dir_info = ctl.model_info(str(self.dir))
+        self.assertTrue(dir_info["is_dir"])
+        self.assertIn("not a model file", dir_info["error"])
+        self.assertIn("not found", ctl.model_info(str(self.dir / "gone.basalt"))["error"])
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in ends through SIGTERM, which Windows does not deliver")
+class Lifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "m.basalt").write_bytes(b"\x00" * 16)
+        self.model = str(self.dir / "m.basalt")
+        self.ctl = ctl.Controller("127.0.0.1", free_port(), self.dir / "data", "/nonexistent/basalt")
+        self.spawn = [sys.executable, FAKE, "--config", "{config}"]
+        self.addCleanup(lambda: self.ctl.managed.stop_sync(grace=5))
+
+    def start(self, load: float = 0.3, **entry):
+        port = free_port()
+        self.ctl.start(make_cfg(self.model, port, load=load, **entry), "t", spawn_argv=self.spawn)
+        return port
+
+    def wait_state(self, wanted, timeout=15.0):
+        return wait_for(lambda: self.ctl.state()["state"] if self.ctl.state()["state"] in wanted else None,
+                        f"state in {wanted}", timeout)
+
+    def test_start_reaches_ready_with_progress(self):
+        port = self.start(load=2.5)
+        self.wait_state({"loading"})
+        st = self.ctl.state()
+        self.assertIsNotNone(st["pid"])
+        self.assertEqual(st["endpoint"], f"http://127.0.0.1:{port}/")
+        self.assertEqual(st["running_config"]["server"]["port"], port)
+        self.wait_state({"ready"})
+        st = self.ctl.state()
+        self.assertEqual(st["load"].get("model"), "fake")
+
+    def test_double_start_is_refused(self):
+        self.start()
+        self.wait_state({"ready"})
+        with self.assertRaises(RuntimeError):
+            self.ctl.start(make_cfg(self.model, free_port()), "t", spawn_argv=self.spawn)
+
+    def test_stop_then_start_again(self):
+        port = self.start()
+        self.wait_state({"ready"})
+        self.assertEqual(self.ctl.stop(), "stopping")
+        self.wait_state({"stopped", "failed"})
+        st = self.ctl.state()
+        self.assertEqual(st["state"], "stopped")
+        self.assertEqual(st["exit_code"], 0)
+        self.assertIsNone(st["pid"])
+        self.ctl.start(make_cfg(self.model, free_port()), "t2", spawn_argv=self.spawn)
+        self.wait_state({"ready"})
+
+    def test_stop_when_nothing_runs(self):
+        with self.assertRaises(RuntimeError):
+            self.ctl.stop()
+
+    def test_repeated_stop_is_refused(self):
+        self.start()
+        self.wait_state({"loading", "ready"})
+        self.ctl.stop()
+        with self.assertRaises(RuntimeError):
+            self.ctl.stop()
+        self.wait_state({"stopped"})
+
+    def test_a_replaced_monitor_goes_quiet(self):
+        """After a stop and a start, the monitor of the ended server must not write the new one's state."""
+        self.start()
+        self.wait_state({"ready"})
+        self.ctl.stop()
+        self.wait_state({"stopped"})
+        self.ctl.start(make_cfg(self.model, free_port()), "t2", spawn_argv=self.spawn)
+        seen = []
+        for _ in range(30):
+            seen.append(self.ctl.state()["state"])
+            if "ready" in seen and "failed" not in seen:
+                break
+            time.sleep(0.1)
+        self.assertNotIn("failed", seen)
+        self.assertEqual(seen[-1], "ready")
+
+    def test_a_server_that_ends_on_its_own_failed(self):
+        port = free_port()
+        cfg = make_cfg(self.model, port)
+        cfg["engine"] = {"fake-exit-after": 1.0}
+        self.ctl.start(cfg, "crash", spawn_argv=self.spawn)
+        self.wait_state({"failed"})
+        st = self.ctl.state()
+        self.assertEqual(st["exit_code"], 3)
+        self.assertIn("exit status 3", st["error"])
+
+    def test_an_occupied_port_is_refused_and_left_alone(self):
+        squatter = socket.socket()
+        squatter.bind(("127.0.0.1", 0))
+        port = squatter.getsockname()[1]
+        squatter.listen(1)
+        self.addCleanup(squatter.close)
+        with self.assertRaises(ValueError) as cm:
+            self.ctl.start(make_cfg(self.model, port), "t", spawn_argv=self.spawn)
+        self.assertIn("already in use", str(cm.exception))
+        self.assertIn("does not touch", str(cm.exception))
+        probe = socket.create_connection(("127.0.0.1", port), timeout=2)   # still there, untouched
+        probe.close()
+
+    def test_the_controllers_own_port_is_refused(self):
+        with self.assertRaises(ValueError) as cm:
+            self.ctl.start(make_cfg(self.model, self.ctl.port), "t", spawn_argv=self.spawn)
+        self.assertIn("controller's own port", str(cm.exception))
+
+    def test_the_missing_engine_binary_is_named(self):
+        with self.assertRaises(ValueError) as cm:
+            self.ctl.start(make_cfg(self.model, free_port()), "t")
+        self.assertIn("engine binary is missing", str(cm.exception))
+
+    def test_only_the_child_is_stopped(self):
+        stranger = socket.socket()
+        stranger.bind(("127.0.0.1", 0))
+        sport = stranger.getsockname()[1]
+        stranger.listen(1)
+        self.addCleanup(stranger.close)
+        self.start()
+        self.wait_state({"ready"})
+        self.ctl.stop()
+        self.wait_state({"stopped"})
+        probe = socket.create_connection(("127.0.0.1", sport), timeout=2)   # the stranger lives on
+        probe.close()
+
+    def test_the_childs_output_reaches_the_log(self):
+        self.start()
+        self.wait_state({"ready"})
+        lines, _ = self.ctl.logs.since(0, 100)
+        text = "\n".join(x["msg"] for x in lines)
+        self.assertIn("fake:", text)
+        self.ctl.stop()
+        self.wait_state({"stopped"})
+        lines, _ = self.ctl.logs.since(0, 200)
+        self.assertIn("stopped", "\n".join(x["msg"] for x in lines))
+
+    def test_the_log_is_bounded(self):
+        buf = LogBuffer(capacity=50)
+        buf.add("server", "\n".join(f"line {i}" for i in range(500)))
+        lines, last = buf.since(0, 1000)
+        self.assertLessEqual(len(lines), 50)
+        self.assertEqual(last, 500)
+
+
+class HttpGuards(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "m.basalt").write_bytes(b"\x00" * 16)
+        self.panel = Panel(self.dir)
+        self.addCleanup(self.panel.close)
+        self.model = str(self.dir / "m.basalt")
+
+    def test_the_page_and_its_assets(self):
+        code, body, r = self.panel.request("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn("text/html", r.getheader("Content-Type"))
+        self.assertIn("Controller", body if isinstance(body, str) else "")
+        for path, ctype in (("/web/app.css", "text/css"), ("/web/controller.css", "text/css"),
+                            ("/web/controller.js", "text/javascript"), ("/web/mark.svg", "image/svg+xml"),
+                            ("/fonts/geist-latin-wght.woff2", "font/woff2")):
+            code, _, r = self.panel.request("GET", path)
+            self.assertEqual(code, 200, path)
+            self.assertIn(ctype, r.getheader("Content-Type"))
+        for path in ("/web/../secret", "/web/..%2fsecret", "/fonts/../app.css", "/web/nope.css"):
+            code, _, _ = self.panel.request("GET", path)
+            self.assertEqual(code, 404, path)
+
+    def test_no_framing_no_cors(self):
+        _, _, r = self.panel.request("GET", "/api/state")
+        self.assertEqual(r.getheader("X-Frame-Options"), "DENY")
+        self.assertIsNone(r.getheader("Access-Control-Allow-Origin"))
+        self.assertIn("frame-ancestors 'none'", r.getheader("Content-Security-Policy") or "")
+
+    def test_a_rebinding_host_is_refused(self):
+        code, _, _ = self.panel.request("GET", "/api/state", headers={"Host": "evil.example.com"})
+        self.assertEqual(code, 403)
+        code, _, _ = self.panel.request("GET", "/api/state", headers={"Host": f"localhost:{self.panel.port}"})
+        self.assertEqual(code, 200)
+
+    def test_mutations_need_json_and_this_pages_origin(self):
+        code, _, _ = self.panel.request("POST", "/api/stop", body={}, headers={"Origin": "https://evil.example"})
+        self.assertEqual(code, 403)
+        code, _, _ = self.panel.request("POST", "/api/stop", body={}, headers={"Content-Type": "text/plain"})
+        self.assertEqual(code, 415)
+        code, body, _ = self.panel.request("POST", "/api/stop", body={},
+                                           headers={"Origin": f"http://127.0.0.1:{self.panel.port}"})
+        self.assertEqual(code, 409)                       # same origin passes the guard; nothing runs
+        code, _, _ = self.panel.request("POST", "/api/stop", body={})
+        self.assertEqual(code, 409)                       # no origin at all (a local tool) passes too
+
+    def test_profile_names_cannot_leave_the_directory(self):
+        cfg = make_cfg(self.model, 8080)
+        code, body, _ = self.panel.request("POST", "/api/profiles", body={"name": "../../evil", "config": cfg})
+        self.assertEqual(code, 400)
+        code, _, _ = self.panel.request("DELETE", "/api/profiles?name=../evil")
+        self.assertEqual(code, 400)
+
+    def test_save_load_delete_a_profile_over_http(self):
+        cfg = make_cfg(self.model, 8080, alias="t")
+        code, body, _ = self.panel.request("POST", "/api/profiles", body={"name": "p1", "config": cfg})
+        self.assertEqual(code, 200)
+        code, body, _ = self.panel.request("GET", "/api/profiles")
+        self.assertEqual([p["name"] for p in body["profiles"]], ["p1"])
+        code, body, _ = self.panel.request("GET", "/api/profile?name=p1")
+        self.assertEqual(body["config"]["models"][0]["alias"], "t")
+        code, _, _ = self.panel.request("DELETE", "/api/profiles?name=p1")
+        self.assertEqual(code, 200)
+        code, _, _ = self.panel.request("DELETE", "/api/profiles?name=p1")
+        self.assertEqual(code, 404)
+
+    def test_save_refuses_a_config_basalt_will_not_take(self):
+        bad = make_cfg(self.model, 8080)
+        bad["models"][0]["max-running"] = 99
+        code, body, _ = self.panel.request("POST", "/api/profiles", body={"name": "p1", "config": bad})
+        self.assertEqual(code, 400)
+        self.assertTrue(any("1..64" in e for e in body["errors"]))
+
+    def test_import_over_http(self):
+        source = {"version": 2, "models": [{"model": "m.basalt"}], "server": {"port": 8080}}
+        p = self.dir / "in.json"
+        p.write_text(json.dumps(source))
+        code, body, _ = self.panel.request("POST", "/api/config/import", body={"path": str(p)})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["config"]["models"][0]["model"], self.model)
+        self.assertTrue(body["notes"])
+        code, body, _ = self.panel.request("POST", "/api/config/import", body={"path": str(self.dir / "gone.json")})
+        self.assertEqual(code, 400)
+        code, _, _ = self.panel.request("POST", "/api/config/import", body={"path": ""})
+        self.assertEqual(code, 400)
+
+    def test_export_over_http(self):
+        cfg = make_cfg(self.model, 8080)
+        out = self.dir / "out" / "x.json"
+        code, body, _ = self.panel.request("POST", "/api/config/export", body={"path": str(out), "config": cfg})
+        self.assertEqual(code, 200)
+        self.assertTrue(out.is_file())
+        code, _, _ = self.panel.request("POST", "/api/config/export", body={"path": str(out), "config": cfg})
+        self.assertEqual(code, 409)                       # exists; overwrite asks first
+        code, _, _ = self.panel.request("POST", "/api/config/export", body={"path": str(out), "config": cfg,
+                                                                            "overwrite": True})
+        self.assertEqual(code, 200)
+        code, _, _ = self.panel.request("POST", "/api/config/export", body={"path": str(out) + ".txt", "config": cfg})
+        self.assertEqual(code, 400)                       # must end in .json
+
+    def test_start_over_http_validates_before_spawning(self):
+        bad = make_cfg(self.model, free_port())
+        bad["models"][0]["max-running"] = 99
+        code, body, _ = self.panel.request("POST", "/api/start", body={"config": bad})
+        self.assertEqual(code, 400)
+        self.assertTrue(any("1..64" in e for e in body["errors"]))
+        code, body, _ = self.panel.request("POST", "/api/start", body={"config": make_cfg(self.model, free_port())})
+        self.assertEqual(code, 400)                       # the engine binary is missing
+        self.assertTrue(any("engine binary is missing" in e for e in body["errors"]))
+        code, _, _ = self.panel.request("POST", "/api/start", body={"config": "nonsense"})
+        self.assertEqual(code, 400)
+
+    def test_the_body_is_limited(self):
+        code, _, _ = self.panel.request("POST", "/api/stop", body={"x": "y" * (70 << 10)})
+        self.assertEqual(code, 400)
+
+    def test_unknown_routes(self):
+        code, _, _ = self.panel.request("GET", "/api/nope")
+        self.assertEqual(code, 404)
+        code, _, _ = self.panel.request("POST", "/api/nope", body={})
+        self.assertEqual(code, 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

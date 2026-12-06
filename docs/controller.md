@@ -61,6 +61,11 @@ Icon=/path/to/basalt/serve/web/controller-icon-512.png
 The window is Linux (GTK 4, libadwaita, PyGObject); the web page stays the cross-platform surface. A Chromium-based
 browser (Chrome, Edge) can also install the page as an app of its own, which joins the app list and the search.
 
+A second entry, **BasaltWeb**, opens the browser view instead of the window: `Exec=/usr/bin/python3 -m desktop
+--web` with `Terminal=true` and the mark-with-a-globe icon (`serve/web/web-icon-*.png`, which the page's manifest
+carries too, so the installed web app wears it). Attached, it opens the running panel and leaves it alone;
+started, the terminal stays open and its Ctrl+C ends the panel.
+
 ## Profiles and config files
 
 - A profile is a version 2 Basalt config: `bin/basalt serve --config FILE` takes a saved profile as it is. Profiles

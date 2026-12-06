@@ -1,14 +1,17 @@
-"""The Basalt control panel's native window: python3 -m desktop [--port N] [--screenshot=PATH].
+"""The Basalt control panel's native window and web launcher: python3 -m desktop [--port N] [--web]
+[--screenshot=PATH].
 
 The window attaches to a panel that already runs on this PC, or starts one (bin/basalt controller) and ends it
-with itself; the server it starts dies with that panel, as documented. GTK 4 and libadwaita come from the system
-Python (PyGObject), the panel's API from serve/controller.py over loopback.
+with itself; --web opens the same panel in the browser instead of in a window: attached, it opens and leaves the
+running panel alone; started, it waits here, so the terminal's Ctrl+C ends the panel as documented. GTK 4 and
+libadwaita come from the system Python (PyGObject), the panel's API from serve/controller.py over loopback.
 """
 from __future__ import annotations
 
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -50,14 +53,25 @@ def start_panel(port: int):
 
 
 def main():
+    def on_term(signum, frame):
+        raise KeyboardInterrupt            # a stop must run the finally that ends what was started
+    try:
+        signal.signal(signal.SIGTERM, on_term)
+    except (ValueError, OSError):
+        pass
+
     args = sys.argv[1:]
     screenshot = None
+    web = False
     port = 8080
     i = 0
     while i < len(args):
         a = args[i]
         if a.startswith("--screenshot="):
             screenshot = a.split("=", 1)[1]
+            args.pop(i)
+        elif a == "--web":
+            web = True
             args.pop(i)
         elif a == "--port":
             port = int(args[i + 1])
@@ -69,9 +83,6 @@ def main():
         else:
             i += 1
 
-    from .api import Api
-    from .app import PanelApp
-
     st = probe(f"http://127.0.0.1:{port}/api/state")
     proc = None
     if st is not None:
@@ -79,8 +90,19 @@ def main():
     else:
         proc, chosen = start_panel(port)
         url = f"http://127.0.0.1:{chosen}"
-    app = PanelApp(Api(url), chosen, screenshot)
     try:
+        if web:
+            import webbrowser
+            webbrowser.open(url)
+            if proc is not None:
+                try:
+                    return proc.wait()          # the terminal stays: its Ctrl+C ends the panel, as documented
+                except KeyboardInterrupt:
+                    pass
+            return 0
+        from .api import Api
+        from .app import PanelApp
+        app = PanelApp(Api(url), chosen, screenshot)
         return app.run(args)
     finally:
         if proc is not None and proc.poll() is None:
@@ -89,7 +111,6 @@ def main():
                 proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

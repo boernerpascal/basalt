@@ -3,16 +3,20 @@ API over a real loopback server."""
 from __future__ import annotations
 
 import json
+import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from desktop import api as dapi  # noqa: E402
 from desktop import forms  # noqa: E402
+from desktop import __main__ as dmain  # noqa: E402
 from serve.tests.test_controller import Panel, free_port, make_cfg  # noqa: E402
 
 FIELDS = [
@@ -127,6 +131,67 @@ class ApiClient(unittest.TestCase):
         with self.assertRaises(dapi.ApiError):
             self.client.state()
         socket.create_connection(("127.0.0.1", moved), timeout=2).close()
+
+
+class WebLauncher(unittest.TestCase):
+    """The --web launcher: attached, it opens the running panel and leaves it alone; a panel it starts dies with
+    its launcher, as the window's does."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(__file__).resolve().parents[2]
+
+    def run_web(self, port, timeout=40):
+        env = dict(os.environ, BROWSER="/bin/true")        # never open a real browser in a test
+        return subprocess.run([sys.executable, "-m", "desktop", "--web", "--port", str(port)],
+                              cwd=str(self.root), env=env, capture_output=True, text=True, timeout=timeout)
+
+    def wait_up(self, port):
+        end = time.time() + 20
+        while time.time() < end and dmain.probe(f"http://127.0.0.1:{port}/api/state") is None:
+            time.sleep(0.3)
+        return dmain.probe(f"http://127.0.0.1:{port}/api/state") is not None
+
+    def test_web_attaches_and_leaves_the_panel_alone(self):
+        port = free_port()
+        ctl = subprocess.Popen([str(self.root / "bin" / "basalt"), "controller", "--port", str(port),
+                                "--data-dir", str(Path(self.tmp.name) / "d")],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=str(self.root))
+
+        def cleanup():
+            if ctl.poll() is None:
+                ctl.terminate()
+                ctl.wait(timeout=10)
+        self.addCleanup(cleanup)
+        self.assertTrue(self.wait_up(port), "the test's own panel never came up")
+        r = self.run_web(port)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIsNone(ctl.poll())                      # the running panel was not touched
+
+    def test_a_panel_web_started_dies_with_its_launcher(self):
+        port = free_port()
+        proc = subprocess.Popen([sys.executable, "-m", "desktop", "--web", "--port", str(port)],
+                                cwd=str(self.root), env=dict(os.environ, BROWSER="/bin/true"),
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def cleanup():
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=15)
+        self.addCleanup(cleanup)
+        self.assertTrue(self.wait_up(port), "the panel the launcher started never came up")
+        proc.terminate()
+        proc.wait(timeout=15)
+        end = time.time() + 15
+        while time.time() < end:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=1)
+                time.sleep(0.3)
+            except OSError:
+                break                                      # the panel died with its launcher
+        else:
+            self.fail("the panel outlived its launcher")
 
 
 if __name__ == "__main__":

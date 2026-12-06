@@ -37,25 +37,29 @@ a different port for the panel. The server the panel starts takes its port from 
 default for that port is 8080 as well: with the panel on 8080, give the server another port. The panel refuses to
 start a server on its own port and says so.
 
-## Putting it in the system menu (Linux)
+## The native window, and the system menu (Linux)
 
-The system's app search lists installed applications, and a web page is not one. Two ways to get the panel into it:
+The system's app search lists installed applications, and neither a web page nor a loopback server is one. The
+panel therefore also exists as a desktop window: `python3 -m desktop` (the system Python's GTK 4 and libadwaita)
+opens the same form, profiles, lifecycle and log in a window, over the same loopback API, drawn without a browser:
+Cairo paints it and no GPU driver loads, so it costs nothing of the VRAM a browser would. It attaches to a panel
+that already runs on this PC, or starts `bin/basalt controller` itself and ends it with itself; the server that
+starts dies with that panel, as above. `--port N` names the address to look for or start, and `--screenshot=PATH`
+captures the window for docs and quits.
 
-- A Chromium-based browser (Chrome, Edge) offers to install the page as an app; the manifest and icons are there, and
-  the installed app joins the app list, the search and the taskbar or dock.
-- Firefox cannot install web apps. Put a `.desktop` entry in `~/.local/share/applications` instead, pointing at your
-  tree, then run `update-desktop-database ~/.local/share/applications`:
+Put either in `~/.local/share/applications`, then run `update-desktop-database ~/.local/share/applications`:
 
 ```ini
 [Desktop Entry]
 Type=Application
 Name=Basalt Controller
-Exec=/path/to/basalt/bin/basalt controller --open
+Exec=/usr/bin/python3 -m desktop
+Path=/path/to/basalt
 Icon=/path/to/basalt/serve/web/controller-icon-512.png
-Terminal=true
 ```
 
-`Terminal=true` keeps the panel's log in a window; Ctrl+C there stops the panel, and with it the server it started.
+The window is Linux (GTK 4, libadwaita, PyGObject); the web page stays the cross-platform surface. A Chromium-based
+browser (Chrome, Edge) can also install the page as an app of its own, which joins the app list and the search.
 
 ## Profiles and config files
 

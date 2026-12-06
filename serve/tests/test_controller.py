@@ -562,8 +562,8 @@ class HttpGuards(unittest.TestCase):
         warning = moved.serve()
         self.addCleanup(moved.shutdown)
         self.assertIn(str(taken), warning)                 # what took it and where the panel went
-        self.assertIn(str(taken + 1), warning)
-        self.assertEqual(moved.port, taken + 1)
+        self.assertGreater(moved.port, taken)              # a busy neighbour may take the first hop
+        self.assertIn(str(moved.port), warning)
         self.assertEqual(moved.state()["port_warning"], warning)
         conn = http.client.HTTPConnection("127.0.0.1", moved.port, timeout=5)
         conn.request("GET", "/api/state")
@@ -593,11 +593,13 @@ class HttpGuards(unittest.TestCase):
         self.addCleanup(stop)
         line = proc.stdout.readline()
         self.assertIn(f"port {taken}", line)
+        moved_port = int(line.split("listens on ", 1)[1].split()[0])   # where it landed, as it says it did
+        self.assertGreater(moved_port, taken)
         end = time.time() + 10
         body = None
         while time.time() < end:
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{taken + 1}/api/state", timeout=2) as r:
+                with urllib.request.urlopen(f"http://127.0.0.1:{moved_port}/api/state", timeout=2) as r:
                     body = json.loads(r.read())
                 break
             except (OSError, ValueError):

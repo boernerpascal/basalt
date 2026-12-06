@@ -30,6 +30,11 @@ let portWarnDismissed = false;   // the taken-port banner, dismissed by hand for
 let state = { state: "stopped" };
 let defaultsCfg = null;         // the data dir's defaults.json, what a new settings page opens with
 let logCursor = 0;
+let currentPage = "overview";   // which workspace page the shell shows
+const RECENT = [];              // the last few log lines, for the overview's activity card
+const PAGE_IDS = ["overview", "model", "generation", "server", "advanced", "logs"];
+const PAGE_OF = { model: "model", sample: "generation", server: "server", mem: "advanced", draft: "advanced" };
+const SVGNS = "http://www.w3.org/2000/svg";
 
 /* ---- the form ---- */
 function inputOf(f) { return document.getElementById("f-" + f.key); }
@@ -235,6 +240,53 @@ function onFieldChange() {
             : byKey.port.hint);
   updateSummary();
   updateNotes();
+  updateOverview();
+}
+
+/* ---- the shell: one page at a time, and where each field's section lives ---- */
+function showPage(name) {
+  currentPage = name;
+  for (const b of document.querySelectorAll(".ctl-nav-b")) {
+    if (b.dataset.page === name) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  }
+  for (const p of document.querySelectorAll(".ctl-page")) p.hidden = p.id !== "page-" + name;
+  history.replaceState(null, "", "#" + name);
+  $(".ctl-main").scrollTop = 0;
+  if (name === "logs" || ["starting", "loading", "stopping"].includes(state.state)) pollLogs();
+}
+
+/* ---- the overview: the model card, the configuration summary and the recent activity, from real state ---- */
+function updateOverview() {
+  if (!FIELDS.length) return;
+  const v = (k) => (document.getElementById("f-" + k)?.value || "").trim();
+  const byKey = Object.fromEntries(FIELDS.map((f) => [f.key, f]));
+  const model = v("model");
+  $("#ov-name").textContent = (modelInfo && modelInfo.name) || (model ? model.split("/").pop() : "no model yet");
+  $("#ov-path").textContent = model || "—";
+  const chips = $("#ov-chips");
+  chips.textContent = "";
+  if (modelInfo && modelInfo.error) chips.append(el("span", "chip err", modelInfo.error));
+  else if (modelInfo && modelInfo.exists) {
+    if (modelInfo.arch) chips.append(el("span", "chip", modelInfo.arch));
+    if (modelInfo.size) chips.append(el("span", "chip", giB(modelInfo.size)));
+    if (modelInfo.vision && modelInfo.vision.projector) chips.append(el("span", "chip ok", "vision projector"));
+  }
+  const rows = $("#ov-rows");
+  rows.textContent = "";
+  const addRow = (label, value, key) => {
+    rows.append(el("dt", null, label), el("dd", null, value));
+    const b = el("button", "ctl-btn plain small");
+    b.type = "button";
+    b.textContent = "edit";
+    b.addEventListener("click", () => showPage(key && byKey[key] ? PAGE_OF[byKey[key].group] : "server"));
+    rows.append(b);
+  };
+  addRow("GPU", v("gpu") || "default", "gpu");
+  addRow("Context", v("max-context") ? `${v("max-context")} tokens` : "default 8192", "max-context");
+  addRow("Concurrency", v("max-running") || "the model's most", "max-running");
+  addRow("KV format", v("kv") || "the model's", "kv");
+  addRow("Endpoint", `http://${urlHost(v("host") || "127.0.0.1")}:${v("port") || "8080"}/`, "port");
 }
 
 /* ---- the summary strip ---- */
@@ -271,16 +323,28 @@ function updateNotes() {
 }
 
 /* ---- messages ---- */
+function bannerIcon(kind) {
+  const ic = document.createElementNS(SVGNS, "svg");
+  ic.setAttribute("class", "ic");
+  ic.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(SVGNS, "use");
+  use.setAttribute("href", "#" + (kind === "ok" ? "i-check" : kind === "err" ? "i-x" : "i-warn"));
+  ic.append(use);
+  return ic;
+}
+
 function showMsg(kind, title, items) {
   const m = $("#msg");
   m.hidden = false;
   m.dataset.k = kind;
   m.textContent = "";
-  m.append(el("div", "t", title));
+  const bd = el("div", "bd");
+  bd.append(el("b", null, title));
   const ul = el("ul");
   for (const x of items || []) ul.append(el("li", null, String(x)));
   if (!items || !items.length) ul.append(el("li", null, ""));
-  m.append(ul);
+  bd.append(ul);
+  m.append(bannerIcon(kind), bd);
 }
 function hideMsg() { $("#msg").hidden = true; }
 
@@ -477,7 +541,7 @@ function renderButtons() {
   const mid = ["starting", "loading", "stopping"].includes(s);
   $("#start").disabled = busy || running || s === "offline";
   $("#stop").disabled = busy || !["starting", "loading", "ready"].includes(s);
-  $("#start").textContent = s === "failed" ? "Start again" : "Start Basalt";
+  $("#start-t").textContent = s === "failed" ? "Start again" : "Start Basalt";
   $("#out-sum").textContent = s === "stopped" ? "" : `${STATE_TEXT[s] || s}${state.pid ? ` · pid ${state.pid}` : ""}`;
 }
 
@@ -487,23 +551,34 @@ function renderState(st) {
   const word = $("#state");
   word.textContent = STATE_TEXT[s] || s;
   word.dataset.s = s;
+  $("#state-chip").dataset.s = s;
+  const ovState = $("#ov-state");
+  ovState.textContent = STATE_TEXT[s] || s;
+  ovState.dataset.s = s;
   const pct = st.load && st.load.percent;
   const loading = s === "loading" && typeof pct === "number";
   $("#pct").hidden = !loading;
   $("#pbar").hidden = !loading;
   if (loading) {
     $("#pct").textContent = `${Math.round(pct)}%`;
-    $("#prog-t").textContent = `loading the model: ${Math.round(pct)}%`;
+    const t = `loading the model: ${Math.round(pct)}%`;
+    $("#prog-t").textContent = t;
+    $("#ov-prog-t").textContent = t;
     $("#prog-bar").hidden = false;
+    $("#ov-prog-bar").hidden = false;
     $("#prog-bar i").style.width = `${pct}%`;
+    $("#ov-prog-bar i").style.width = `${pct}%`;
   } else {
     $("#prog-bar").hidden = true;
-    $("#prog-t").textContent = s === "stopped" ? "the server is stopped"
+    $("#ov-prog-bar").hidden = true;
+    const t = s === "stopped" ? "the server is stopped"
       : s === "starting" ? "starting the server…"
       : s === "stopping" ? "stopping the server…"
       : s === "failed" ? `the server ended (exit status ${st.exit_code ?? "?"})${st.error ? `: ${st.error}` : ""}`
       : s === "ready" ? `ready${st.pid ? ` (pid ${st.pid})` : ""}`
       : STATE_TEXT[s] || s;
+    $("#prog-t").textContent = t;
+    $("#ov-prog-t").textContent = t;
   }
   const live = st.endpoint && ["loading", "ready"].includes(s);
   $("#dash").hidden = !live;
@@ -538,7 +613,7 @@ async function poll() {
     return;
   }
   const active = ["starting", "loading", "stopping"].includes(state.state);
-  if ($("#out").open || active) await pollLogs();
+  if (currentPage === "logs" || active) await pollLogs();
 }
 
 /* ---- the log ---- */
@@ -563,6 +638,20 @@ async function pollLogs() {
   while (log.childElementCount > MAXLOG) log.firstChild.remove();
   logCursor = r.last;
   if (follow) log.scrollTop = log.scrollHeight;
+  RECENT.push(...r.lines);
+  while (RECENT.length > 20) RECENT.shift();
+  renderActivity();
+}
+
+function renderActivity() {
+  const box = $("#ov-activity");
+  box.textContent = "";
+  if (!RECENT.length) { box.append(el("span", "dim", "no output yet")); return; }
+  for (const e of RECENT.slice(-6).reverse()) {
+    const d = el("div", e.lvl === "info" ? "" : e.lvl);
+    d.append(el("i", null, clock(e.t * 1000)), el("span", null, e.msg));
+    box.append(d);
+  }
 }
 
 /* ---- wiring ---- */
@@ -580,6 +669,7 @@ function init() {
     }
     buildForm();
     applyConfig(defaultsCfg ? JSON.parse(JSON.stringify(defaultsCfg)) : { version: 2, models: [{}] });
+    fetchModelInfo();                    // the overview's model card reads the pack the way a typed path does
   $("#save").addEventListener("click", saveProfile);
   $("#del").addEventListener("click", deleteProfile);
   $("#import").addEventListener("click", importConfig);
@@ -609,10 +699,23 @@ function init() {
     if (ev.key === "Enter") { ev.preventDefault(); $(`#${id === "imp" ? "#import" : "#export"}`).click(); }
   });
   $("#pname").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); saveProfile(); } });
-  $("#out").addEventListener("toggle", () => { if ($("#out").open) pollLogs(); });
+  for (const b of document.querySelectorAll(".ctl-nav-b")) b.addEventListener("click", () => showPage(b.dataset.page));
+  for (const b of document.querySelectorAll("[data-goto]")) b.addEventListener("click", () => showPage(PAGE_OF[b.dataset.goto] || b.dataset.goto));
+  const closeIo = () => { $("#io-pop").hidden = true; $("#io-menu").setAttribute("aria-expanded", "false"); };
+  $("#io-menu").addEventListener("click", () => {
+    const open = $("#io-pop").hidden;
+    $("#io-pop").hidden = !open;
+    $("#io-menu").setAttribute("aria-expanded", String(open));
+  });
+  document.addEventListener("click", (ev) => {
+    if (!$("#io-pop").hidden && !ev.target.closest("#io-pop") && !ev.target.closest("#io-menu")) closeIo();
+  });
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && !$("#io-pop").hidden) closeIo(); });
   updateSummary();
   refreshProfiles();
   poll();
+  const want = location.hash.slice(1);
+  showPage(PAGE_IDS.includes(want) ? want : "overview");
   setInterval(poll, 1500);
   })();
 }

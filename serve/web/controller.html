@@ -17,100 +17,150 @@
 </head>
 <body class="ctl">
 
-<header class="top">
+<svg class="ctl-sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-overview" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="2" y="2" width="5.2" height="5.2" rx="1.2"/><rect x="8.8" y="2" width="5.2" height="5.2" rx="1.2"/><rect x="2" y="8.8" width="5.2" height="5.2" rx="1.2"/><rect x="8.8" y="8.8" width="5.2" height="5.2" rx="1.2"/></g></symbol>
+  <symbol id="i-model" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 1.6 13.8 4.8v6.4L8 14.4 2.2 11.2V4.8Z"/><path d="M2.2 4.8 8 8l5.8-3.2M8 8v6.4"/></g></symbol>
+  <symbol id="i-gen" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 4.5h12M2 8h12M2 11.5h12"/><circle cx="5.6" cy="4.5" r="1.5" fill="var(--bg)"/><circle cx="10.4" cy="8" r="1.5" fill="var(--bg)"/><circle cx="6.4" cy="11.5" r="1.5" fill="var(--bg)"/></g></symbol>
+  <symbol id="i-server" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="2" y="2.6" width="12" height="4.4" rx="1.2"/><rect x="2" y="9" width="12" height="4.4" rx="1.2"/><path d="M4.4 4.8h.01M4.4 11.2h.01" stroke-linecap="round"/></g></symbol>
+  <symbol id="i-adv" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="2.6"/><path d="M8 1.8v2M8 12.2v2M1.8 8h2M12.2 8h2M3.7 3.7l1.4 1.4M10.9 10.9l1.4 1.4M12.3 3.7l-1.4 1.4M5.1 10.9l-1.4 1.4"/></g></symbol>
+  <symbol id="i-logs" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.4" width="12.4" height="11.2" rx="1.6"/><path d="m4.4 6 2.2 2-2.2 2M8.6 10h3"/></g></symbol>
+  <symbol id="i-warn" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2 14.6 13.4H1.4Z"/><path d="M8 6.4v3.2M8 11.6h.01"/></g></symbol>
+  <symbol id="i-x" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="6"/><path d="m5.8 5.8 4.4 4.4M10.2 5.8l-4.4 4.4"/></g></symbol>
+  <symbol id="i-check" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="m5.4 8.2 1.8 1.8 3.4-3.8"/></g></symbol>
+  <symbol id="i-play" viewBox="0 0 16 16"><path d="M5 3.4v9.2l7.4-4.6Z" fill="currentColor"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 16 16"><rect x="4.2" y="4.2" width="7.6" height="7.6" rx="1.2" fill="currentColor"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6.4 3.2H3.2v9.6h9.6V9.6"/><path d="M9.2 2.8h4v4M12.9 3.1 7.6 8.4"/></g></symbol>
+  <symbol id="i-edit" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.3 2.5 13.5 4.7 5.6 12.6l-3 .8.8-3Z"/><path d="m9.9 3.9 2.2 2.2"/></g></symbol>
+  <symbol id="i-save" viewBox="0 0 16 16"><g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.4v7.2M5.2 7l2.8 2.8L10.8 7"/><path d="M2.6 11.4v1.4a.8.8 0 0 0 .8.8h9.2a.8.8 0 0 0 .8-.8v-1.4"/></g></symbol>
+  <symbol id="i-dots" viewBox="0 0 16 16"><g fill="currentColor"><circle cx="8" cy="3.6" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="8" cy="12.4" r="1.2"/></g></symbol>
+</svg>
+
+<header class="top ctl-top">
   <div class="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></div>
-  <div class="crumb">
-    <span class="crumb-sep" aria-hidden="true">/</span>
-    <span class="model">Controller</span>
-  </div>
+  <span class="crumb-sep" aria-hidden="true">/</span>
+  <span class="ctl-title">Controller</span>
   <span class="grow"></span>
-  <span class="sp">
+  <span class="ctl-status" id="state-chip" data-s="stopped">
+    <i class="dot" aria-hidden="true"></i>
     <span class="state" id="state" data-s="stopped">Stopped</span>
     <span class="state" id="pct" data-s="loading" hidden></span>
+    <span class="pbar" id="pbar" hidden><i></i></span>
   </span>
-  <span class="pbar" id="pbar" hidden><i></i></span>
-  <a class="unload" id="dash" href="#" target="_blank" rel="noopener" hidden>Dashboard</a>
-  <span class="ctl-port">
-    <span class="where" aria-hidden="true">127.0.0.1:</span>
+  <a class="ctl-btn plain small" id="dash" href="#" target="_blank" rel="noopener" hidden><svg class="ic" aria-hidden="true"><use href="#i-ext"/></svg>Open dashboard</a>
+  <span class="ctl-port" title="the panel's own port; Move reopens the page there">
+    <span class="lbl">panel</span>
     <input id="panel-port" type="number" inputmode="numeric" min="1" max="65535" aria-label="the panel's own port"
            title="the panel's own port; Move reopens the page there">
     <button type="button" class="ctl-btn plain small" id="panel-move" title="move the panel to this port">Move</button>
   </span>
 </header>
 
-<main>
-  <div class="ctl-msg" id="portwarn" data-k="warn" hidden>
-    <div class="t">the panel's port was taken</div>
-    <div class="pw-row"><span id="portwarn-t"></span>
-      <button type="button" class="ctl-btn plain small" id="portwarn-x">Dismiss</button></div>
-  </div>
-  <div class="ctl-msg" id="msg" role="status" aria-live="polite" hidden></div>
+<div class="ctl-body">
+  <nav class="ctl-nav" aria-label="Controller sections">
+    <button type="button" class="ctl-nav-b" data-page="overview" aria-current="page"><svg class="ic" aria-hidden="true"><use href="#i-overview"/></svg><span>Overview</span></button>
+    <button type="button" class="ctl-nav-b" data-page="model"><svg class="ic" aria-hidden="true"><use href="#i-model"/></svg><span>Model</span></button>
+    <button type="button" class="ctl-nav-b" data-page="generation"><svg class="ic" aria-hidden="true"><use href="#i-gen"/></svg><span>Generation</span></button>
+    <button type="button" class="ctl-nav-b" data-page="server"><svg class="ic" aria-hidden="true"><use href="#i-server"/></svg><span>Server</span></button>
+    <button type="button" class="ctl-nav-b" data-page="advanced"><svg class="ic" aria-hidden="true"><use href="#i-adv"/></svg><span>Advanced</span></button>
+    <button type="button" class="ctl-nav-b" data-page="logs"><svg class="ic" aria-hidden="true"><use href="#i-logs"/></svg><span>Logs</span></button>
+  </nav>
 
-  <section class="ctl-profile" aria-label="Profile">
-    <div class="fld">
-      <label for="prof">Profile</label>
-      <select id="prof"><option value="">New settings (not saved)</option></select>
-    </div>
-    <div class="fld">
-      <label for="pname">Name</label>
-      <input id="pname" type="text" placeholder="a name for this profile" autocomplete="off" spellcheck="false">
-    </div>
-    <div class="io">
-      <button type="button" class="ctl-btn ghost small" id="save">Save profile</button>
-      <button type="button" class="ctl-btn plain small" id="del" disabled>Delete</button>
-    </div>
-    <div class="ctl-io">
-      <div class="fld">
-        <label for="imp">Import a config file</label>
-        <input id="imp" type="text" placeholder="/path/to/config.json" autocomplete="off" spellcheck="false">
+  <main class="ctl-main">
+    <div class="ctl-banners">
+      <div class="ctl-banner warn" id="portwarn" hidden>
+        <svg class="ic" aria-hidden="true"><use href="#i-warn"/></svg>
+        <div class="bd"><b>the panel's port was taken</b><span id="portwarn-t"></span></div>
+        <button type="button" class="ctl-btn plain small" id="portwarn-x">Dismiss</button>
       </div>
-      <button type="button" class="ctl-btn plain small" id="import">Import</button>
-      <div class="fld">
-        <label for="exp">Export the config to</label>
-        <input id="exp" type="text" placeholder="/path/to/export.json" autocomplete="off" spellcheck="false">
-      </div>
-      <button type="button" class="ctl-btn plain small" id="export">Export</button>
+      <div class="ctl-banner" id="msg" role="status" aria-live="polite" hidden></div>
     </div>
-  </section>
 
-  <form id="form" class="ctl-form" autocomplete="off">
-    <fieldset>
-      <legend>Model</legend>
-      <div class="ctl-grid" id="g-model"></div>
-    </fieldset>
-    <fieldset>
-      <legend>Sampling and reasoning</legend>
-      <div class="ctl-grid" id="g-sample"></div>
-    </fieldset>
-    <fieldset>
-      <legend>Server</legend>
-      <div class="ctl-grid" id="g-server"></div>
-    </fieldset>
-    <details class="ctl-adv" id="adv">
-      <summary>Advanced</summary>
-      <div class="inner">
-        <h3>Memory and cache</h3>
-        <div class="ctl-grid" id="g-mem"></div>
-        <h3>Drafting and prompt</h3>
-        <div class="ctl-grid" id="g-draft"></div>
-        <h3>Kept from the imported file</h3>
-        <div class="ctl-kept" id="kept"></div>
-      </div>
-    </details>
-  </form>
+    <form id="form" class="ctl-pages" autocomplete="off">
+    <section class="ctl-page" id="page-overview" aria-label="Overview">
+      <div class="ov-grid">
+        <article class="card ov-profile">
+          <h2>Profile</h2>
+          <p class="sub">Which config this page edits, and where it is kept.</p>
+          <div class="fld"><label for="prof">Profile</label>
+            <select id="prof"><option value="">New settings (not saved)</option></select></div>
+          <div class="fld"><label for="pname">Name</label>
+            <input id="pname" type="text" placeholder="a name for this profile" autocomplete="off" spellcheck="false"></div>
+          <div class="prof-io">
+            <button type="button" class="ctl-btn ember small" id="save"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg>Save</button>
+            <button type="button" class="ctl-btn plain small" id="del" disabled>Delete</button>
+            <span class="grow"></span>
+            <button type="button" class="ctl-btn plain small" id="io-menu" aria-expanded="false" aria-controls="io-pop"><svg class="ic" aria-hidden="true"><use href="#i-dots"/></svg>Import / export</button>
+          </div>
+          <div class="io-pop" id="io-pop" hidden>
+            <div class="fld"><label for="imp">Import a config file</label>
+              <input id="imp" type="text" placeholder="/path/to/config.json" autocomplete="off" spellcheck="false"></div>
+            <button type="button" class="ctl-btn plain small" id="import">Import</button>
+            <div class="fld"><label for="exp">Export the config to</label>
+              <input id="exp" type="text" placeholder="/path/to/export.json" autocomplete="off" spellcheck="false"></div>
+            <button type="button" class="ctl-btn plain small" id="export">Export</button>
+          </div>
+        </article>
 
-  <details class="ctl-out" id="out">
-    <summary>Output <span class="dim" id="out-sum"></span></summary>
-    <div class="inner">
-      <div class="ctl-prog">
-        <span id="prog-t">the server is stopped</span>
-        <span class="pbar" id="prog-bar" hidden><i></i></span>
+        <article class="card ov-model">
+          <h2>Model</h2>
+          <div class="ov-name" id="ov-name">no model yet</div>
+          <div class="ov-path mono" id="ov-path">&mdash;</div>
+          <div class="ov-chips" id="ov-chips"></div>
+          <div class="ov-io"><button type="button" class="ctl-btn ghost small" data-goto="model"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg>Change path</button></div>
+        </article>
+
+        <article class="card ov-config">
+          <h2>This configuration</h2>
+          <p class="sub">What Basalt will be started with. Each row jumps to its section.</p>
+          <dl class="ov-rows" id="ov-rows"></dl>
+        </article>
+
+        <article class="card ov-status">
+          <h2>Status</h2>
+          <div class="ov-state" id="ov-state">Stopped</div>
+          <div class="ctl-prog"><span id="ov-prog-t">the server is stopped</span>
+            <span class="pbar" id="ov-prog-bar" hidden><i></i></span></div>
+          <div class="ov-act-head"><h3>Recent activity</h3>
+            <button type="button" class="ctl-btn plain small" data-goto="logs">Open logs</button></div>
+          <div class="ov-act mono" id="ov-activity"><span class="dim">no output yet</span></div>
+        </article>
       </div>
-      <div class="ctl-log" id="log" role="log" aria-live="off" tabindex="0"><span class="empty">No output yet.</span></div>
-      <div class="meta" id="meta"></div>
-    </div>
-  </details>
-</main>
+    </section>
+
+    <section class="ctl-page" id="page-model" hidden aria-label="Model settings">
+      <header class="page-head"><h1>Model</h1><p>Which pack runs, on which cards, at what context.</p></header>
+      <div class="card"><div class="ctl-grid" id="g-model"></div></div>
+    </section>
+
+    <section class="ctl-page" id="page-generation" hidden aria-label="Generation settings">
+      <header class="page-head"><h1>Generation</h1><p>Sampling and reasoning, for every request this server answers.</p></header>
+      <div class="card"><div class="ctl-grid" id="g-sample"></div></div>
+    </section>
+
+    <section class="ctl-page" id="page-server" hidden aria-label="Server settings">
+      <header class="page-head"><h1>Server</h1><p>The address Basalt listens on. Loopback by default.</p></header>
+      <div class="card"><div class="ctl-grid" id="g-server"></div></div>
+    </section>
+
+    <section class="ctl-page" id="page-advanced" hidden aria-label="Advanced settings">
+      <header class="page-head"><h1>Advanced</h1><p>Memory, caching, drafting, and what an imported file keeps beyond the form.</p></header>
+      <div class="card"><h3 class="grp">Memory and cache</h3><div class="ctl-grid" id="g-mem"></div></div>
+      <div class="card"><h3 class="grp">Drafting and prompt</h3><div class="ctl-grid" id="g-draft"></div></div>
+      <div class="card"><h3 class="grp">Kept from the imported file</h3><div class="ctl-kept" id="kept"></div></div>
+    </section>
+
+    <section class="ctl-page" id="page-logs" hidden aria-label="Logs">
+      <header class="page-head"><h1>Logs</h1><p>The managed server's output, newest last.<span class="dim" id="out-sum"></span></p></header>
+      <div class="card log-card">
+        <div class="ctl-prog"><span id="prog-t">the server is stopped</span>
+          <span class="pbar" id="prog-bar" hidden><i></i></span></div>
+        <div class="ctl-log" id="log" role="log" aria-live="off" tabindex="0"><span class="empty">No output yet.</span></div>
+        <div class="meta" id="meta"></div>
+      </div>
+    </section>
+    </form>
+  </main>
+</div>
 
 <footer class="tail ctl-sum">
   <span class="sum">model <b id="s-model">none</b></span>
@@ -119,8 +169,8 @@
   <span class="sum">endpoint <b id="s-end">-</b></span>
   <span class="note" id="s-note" hidden></span>
   <span class="grow"></span>
-  <button type="button" class="ctl-btn primary" id="start">Start Basalt</button>
-  <button type="button" class="ctl-btn danger" id="stop" disabled>Stop</button>
+  <button type="button" class="ctl-btn ember" id="start"><svg class="ic" aria-hidden="true"><use href="#i-play"/></svg><span id="start-t">Start Basalt</span></button>
+  <button type="button" class="ctl-btn danger" id="stop" disabled><svg class="ic" aria-hidden="true"><use href="#i-stop"/></svg>Stop</button>
 </footer>
 
 </body>

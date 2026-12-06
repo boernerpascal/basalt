@@ -430,6 +430,20 @@ class HttpGuards(unittest.TestCase):
             code, _, _ = self.panel.request("GET", path)
             self.assertEqual(code, 404, path)
 
+    def test_the_page_is_an_app_shell_with_every_setting_reachable(self):
+        code, body, _ = self.panel.request("GET", "/")
+        self.assertEqual(code, 200)
+        for needle in ('data-page="overview"', 'data-page="model"', 'data-page="generation"',
+                       'data-page="server"', 'data-page="advanced"', 'data-page="logs"',
+                       'id="page-overview"', 'id="page-model"', 'id="page-generation"', 'id="page-server"',
+                       'id="page-advanced"', 'id="page-logs"', 'class="tail ctl-sum"', 'id="portwarn"',
+                       'id="start-t"', 'id="state-chip"', 'id="ov-rows"', 'id="ov-activity"',
+                       'id="g-model"', 'id="g-sample"', 'id="g-server"', 'id="g-mem"', 'id="g-draft"',
+                       'id="kept"', 'id="io-pop"', 'id="panel-port"', 'href="#i-logs"'):
+            self.assertIn(needle, body)
+        self.assertNotIn(' style="', body)        # the page's CSP allows no inline styles, and none is used
+        self.assertNotIn("<style", body)
+
     def test_no_framing_no_cors(self):
         _, _, r = self.panel.request("GET", "/api/state")
         self.assertEqual(r.getheader("X-Frame-Options"), "DENY")

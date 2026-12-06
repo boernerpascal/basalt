@@ -17,10 +17,14 @@ The panel runs in the source tree, like `basalt serve`, and starts the engine bi
 `--host` (a loopback address only), `--port`, `--data-dir`, `--engine-bin`, `--open`. It prints the address when it
 listens, and the server it starts stops with it.
 
-The page: a profile row (pick, save, delete; import and export a config file by local path), the form (Model,
-Sampling and reasoning, Server, and an Advanced drawer for memory, caches, drafting and prompt), a summary strip
-with the selected model, the GPUs, the context, the endpoint and the one action, and an output drawer with the
-startup progress and the server's recent lines.
+The page is a small app shell: a header (the mark, "Controller", a labelled status chip, the dashboard door and the
+panel's own port), a left navigation -- Overview, Model, Generation, Server, Advanced, Logs -- that becomes a
+scrollable row on narrow windows, and a persistent launch strip with the selected model, the GPUs, the context, the
+endpoint and the one action. Overview is the useful first screen: the profile (pick, save, delete; import or export
+a config file by local path behind a menu), the model card with the pack's own metadata, a summary of the
+configuration with a jump to each section, and the recent activity. The settings pages hold every field, grouped,
+with labels above inputs, units beside values and the warnings kept visible; Logs shows the managed server's output
+with the startup progress above it.
 
 ## The icon, and the panel's port
 

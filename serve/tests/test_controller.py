@@ -283,6 +283,20 @@ class Lifecycle(unittest.TestCase):
         return wait_for(lambda: self.ctl.state()["state"] if self.ctl.state()["state"] in wanted else None,
                         f"state in {wanted}", timeout)
 
+    def test_the_real_start_gets_the_scope_and_the_fake_never_does(self):
+        run = self.dir / "x.json"
+        self.assertEqual(ctl.serve_argv("/bin/basalt", run, self.spawn),
+                         [sys.executable, FAKE, "--config", str(run)])
+        prefix = ctl.scope_prefix()
+        self.assertEqual(ctl.serve_argv("/bin/basalt", run, None),
+                         prefix + ["/bin/basalt", "serve", "--config", str(run)])
+        if prefix:                                   # linux with systemd-run: its own user scope
+            self.assertEqual(prefix[:4], ["systemd-run", "--user", "--scope", "--quiet"])
+            self.assertTrue(prefix[4].startswith("--unit=basalt-managed-"))
+
+    def test_sweeping_stale_scopes_is_safe_when_there_are_none(self):
+        ctl.sweep_stale_scopes()                    # no basalt-managed units in the tests: it must not raise
+
     def test_start_reaches_ready_with_progress(self):
         port = self.start(load=2.5)
         self.wait_state({"loading"})

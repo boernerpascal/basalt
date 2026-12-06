@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -414,9 +415,11 @@ class ManagedServer:
             self.state, self.error, self.exit_code = "starting", "", None
             self.load, self._loaded_seen, self._stop_requested, self._stopping = {}, False, False, False
             self.started_at = time.time()
-            argv = spawn_argv or [self.engine_bin, "serve", "--config", str(run_path)]
-            argv = [str(run_path) if a == "{config}" else a for a in argv]
-            self.proc = _popen_piped(argv)
+            argv = serve_argv(self.engine_bin, run_path, spawn_argv)
+            scoped = spawn_argv is None and bool(scope_prefix())
+            # a scoped child is systemd-run: on the panel's death it must get TERM, which it forwards to the
+            # scope, so the server ends the clean way instead of being left running in its scope
+            self.proc = _popen_piped(argv, death=signal.SIGTERM if scoped else None)
         threading.Thread(target=self._pump, daemon=True, name="server-output").start()
         threading.Thread(target=self._monitor, daemon=True, name="server-monitor").start()
 
@@ -554,9 +557,42 @@ class ManagedServer:
                 self.state = "stopped"
 
 
-def _popen_piped(argv: list[str]) -> subprocess.Popen:
+def _popen_piped(argv: list[str], death: int | None = None) -> subprocess.Popen:
     """lifeline.popen with the child's output on pipes: the panel shows it, the terminal does not have to."""
-    return lifeline.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return lifeline.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, death_signal=death)
+
+
+def scope_prefix() -> list[str]:
+    """The managed server's own systemd user scope on Linux: systemd-oomd then kills the server under memory
+    pressure instead of whatever desktop the panel lives in. Empty elsewhere -- no such scope to be had."""
+    if sys.platform != "linux" or not os.environ.get("XDG_RUNTIME_DIR") or shutil.which("systemd-run") is None:
+        return []
+    return ["systemd-run", "--user", "--scope", "--quiet", f"--unit=basalt-managed-{os.getpid()}"]
+
+
+def sweep_stale_scopes() -> None:
+    """A scope dies with the controller that started it (its systemd-run child); a controller killed outright
+    can leave one behind, so stop any basalt-managed scope this process did not start. Best effort."""
+    mine = f"basalt-managed-{os.getpid()}.scope"
+    try:
+        out = subprocess.run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend",
+                              "basalt-managed-*.scope"], capture_output=True, text=True, timeout=5)
+        for line in out.stdout.splitlines():
+            unit = line.split()[0] if line.split() else ""
+            if unit.endswith(".scope") and unit != mine:
+                subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def serve_argv(engine_bin: str, run_path: Path, spawn_argv: list[str] | None) -> list[str]:
+    """The command the managed server runs: the tests' stand-in replaces it outright, the real one gets the
+    panel's scope when this platform has one."""
+    argv = spawn_argv or [engine_bin, "serve", "--config", str(run_path)]
+    argv = [str(run_path) if a == "{config}" else a for a in argv]
+    if spawn_argv is None:
+        argv = scope_prefix() + argv
+    return argv
 
 
 class Controller:
@@ -583,6 +619,7 @@ class Controller:
         """Listen and serve until shutdown(); the loop thread survives a port move. A taken port moves the panel
         to the next free one instead of keeping it closed, and the warning says so; returns it, empty when the
         panel got the port it asked for."""
+        sweep_stale_scopes()
         self.httpd, self.port, self.port_warning = bind_panel(self.host, self.port,
                                                               lambda addr: Server(addr, self.handler))
         self._http_thread = threading.Thread(target=self._serve_loop, daemon=True, name="panel-http")

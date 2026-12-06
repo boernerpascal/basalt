@@ -32,6 +32,19 @@ SERVER = textwrap.dedent("""
     time.sleep(600)
 """)
 
+SERVER_TERM = textwrap.dedent("""
+    import os, signal, sys, time
+    sys.path.insert(0, {root!r})
+    from serve.engine import lifeline
+    marker = {marker!r}
+    child = [sys.executable, "-c",
+             "import signal, sys, time; signal.signal(signal.SIGTERM,"
+             " lambda *a: (open(sys.argv[1], 'w').close(), time.sleep(600))); time.sleep(600)", marker]
+    lifeline.popen(child, death_signal=signal.SIGTERM)
+    print(os.getpid(), flush=True)
+    time.sleep(600)
+""")
+
 
 class Reap(unittest.TestCase):
     def test_reap_ends_a_child_that_ignores_terminate(self):
@@ -85,6 +98,31 @@ class Flags(unittest.TestCase):
                 mock.patch.object(os, "getppid", return_value=1), mock.patch.object(os, "kill") as kill:
             lifeline._child_setup(77)()
         kill.assert_called_once_with(os.getpid(), signal.SIGKILL)
+
+    def test_the_death_signal_reaches_the_prctl_and_the_dead_parent_check(self):
+        calls = []
+        with mock.patch.object(os, "setpgid"), \
+                mock.patch.object(lifeline, "_prctl", lambda *a: calls.append(a)), \
+                mock.patch.object(os, "getppid", return_value=1), mock.patch.object(os, "kill") as kill:
+            lifeline._child_setup(77, None, signal.SIGTERM)()
+        self.assertEqual(calls, [(lifeline.PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)])
+        kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+
+    def test_popen_passes_its_death_signal_into_the_child_setup(self):
+        seen, calls = {}, []
+
+        def fake(args, **kw):
+            seen["kw"] = kw
+            return mock.Mock()
+
+        with mock.patch.object(lifeline, "WINDOWS", False), mock.patch.object(subprocess, "Popen", fake), \
+                mock.patch.object(lifeline, "_prctl", lambda *a: calls.append(a)), \
+                mock.patch.object(os, "setpgid"), mock.patch.object(os, "getppid", return_value=77), \
+                mock.patch.object(os, "kill") as kill:
+            lifeline.popen(["x"], death_signal=signal.SIGTERM)
+            seen["kw"]["preexec_fn"]()
+        self.assertEqual(calls, [(lifeline.PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)])
+        kill.assert_called_once_with(os.getpid(), signal.SIGTERM)   # the getppid mock says the parent is gone
 
     def test_the_job_object_is_a_no_op_off_windows(self):
         if os.name == "nt":
@@ -169,3 +207,26 @@ class ServerKilled(unittest.TestCase):
         self.assertNotEqual(info["group"], info["server_group"])
         proc.kill()
         proc.wait()
+
+    def test_a_scoped_child_gets_term_not_kill_when_the_server_is_killed(self):
+        """The panel's scoped server is systemd-run: on the server's death it must be told with TERM, which it
+        forwards to the scope, so a model server inside ends the clean way instead of outliving everything."""
+        marker = Path(self.temp.name) / "term-hit"
+        script = Path(self.temp.name) / "term-server.py"
+        script.write_text(SERVER_TERM.format(root=str(ROOT), marker=str(marker)), encoding="utf-8")
+        proc = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+        server_pid = int(proc.stdout.readline())
+        self.pids.append(server_pid)
+        time.sleep(0.5)
+        ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+        child = [int(line.split()[0]) for line in ps.splitlines()
+                 if str(marker) in line and "term-server" not in line]
+        self.assertEqual(len(child), 1, "the stand-in never started")
+        self.pids += child
+        proc.kill()
+        proc.wait()
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end and not marker.exists():
+            time.sleep(0.05)
+        self.assertTrue(marker.exists(), "the scoped child never got the TERM")
+        os.kill(child[0], signal.SIGKILL)

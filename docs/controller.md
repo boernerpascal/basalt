@@ -107,6 +107,15 @@ too: on Linux the kernel ties the child's death to the parent, on Windows a job 
 running after the panel closes, start it with `bin/basalt serve` yourself. The panel's log of the server is bounded
 to the last 2000 lines.
 
+**Sturdy, and no log file.** On Linux the managed server runs in its own systemd user scope
+(`systemd-run --user --scope`), so systemd-oomd kills the server under memory pressure instead of whatever desktop
+the panel lives in -- the arrangement a personal run script would give it. The death signal for that wrapper is
+then SIGTERM, which systemd-run forwards into the scope, so the server ends the clean way even when the panel is
+killed outright; elsewhere, or where systemd is not there, the server runs as the panel's direct child as before.
+The server's output lives only in memory: a bounded buffer feeds the page and the window's log view, and nothing
+is written to disk. The only file a start writes is the run's config snapshot, kept for post-mortems, as a run
+script's config file is.
+
 ## Security
 
 - The panel binds a loopback address only (`127.0.0.1`, `localhost`, `::1`); a `--host` beyond this PC is refused.

@@ -91,9 +91,6 @@ class PanelApp(Adw.Application):
             self.window.present()
             return
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
-        settings = Gtk.Settings.get_default()
-        if settings is not None:
-            settings.set_property("gtk-application-prefer-dark-theme", True)
         provider = Gtk.CssProvider()
         provider.load_from_string(_CSS)
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
@@ -156,12 +153,14 @@ class PanelApp(Adw.Application):
         win.set_content(view)
         win.present()
         if self.screenshot:
+            self._shot_tries = 0
             GLib.timeout_add_seconds(2, self._take_screenshot)
         GLib.timeout_add(POLL_MS, self._poll_tick)
         self._bootstrap()
 
     def _take_screenshot(self):
-        """Capture the window to PNG (diagnostic mode) and quit."""
+        """Capture the window to PNG (diagnostic mode) and quit: a widget may lack an allocation for a moment,
+        so try again each second until it works, then give up and quit."""
         try:
             win = self.window
             snap = Gtk.Snapshot()
@@ -171,11 +170,17 @@ class PanelApp(Adw.Application):
             w, h = win.get_width(), win.get_height()
             viewport = Graphene.Rect()
             viewport.init(0, 0, w, h)
-            renderer.render_texture(node, viewport).save_to_png(self.screenshot)
-            print(f"screenshot saved: {self.screenshot} ({w}x{h})")
+            texture = renderer.render_texture(node, viewport)
+            if texture is not None:
+                texture.save_to_png(self.screenshot)
+                print(f"screenshot saved: {self.screenshot} ({w}x{h})")
+                self.quit()
+                return False
         except Exception:
-            import traceback
-            traceback.print_exc()
+            pass
+        if self._shot_tries < 6:
+            self._shot_tries += 1
+            return True                                  # another second, another try
         self.quit()
         return False
 

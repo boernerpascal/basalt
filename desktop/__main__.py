@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -41,6 +42,8 @@ def start_panel(port: int):
             break
         found = LISTENING.search(line)
         if found and "listening on" in line:
+            # drain the rest forever: a pipe nobody reads would fill, and the controller's stop path writes to it
+            threading.Thread(target=lambda: [None for _ in proc.stdout], daemon=True).start()
             return proc, int(found.group(1))
     proc.kill()
     raise SystemExit("the panel never started; build the engine first, or pass --port with a free one")

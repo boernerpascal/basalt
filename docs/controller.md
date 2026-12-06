@@ -7,7 +7,7 @@ the panel links to once the server answers.
 ## Start it
 
 ```sh
-bin/basalt controller                      # the page: http://127.0.0.1:8090
+bin/basalt controller                      # the page: http://127.0.0.1:8080
 bin/basalt controller --port 8100 --open   # another port, and the browser opens
 python -m serve.controller                 # the same page, run from the source tree
 ```
@@ -21,6 +21,19 @@ The page: a profile row (pick, save, delete; import and export a config file by 
 Sampling and reasoning, Server, and an Advanced drawer for memory, caches, drafting and prompt), a summary strip
 with the selected model, the GPUs, the context, the endpoint and the one action, and an output drawer with the
 startup progress and the server's recent lines.
+
+## The icon, and the panel's port
+
+The page carries the Basalt mark and a web app manifest: a browser (Chrome, Edge, ...) offers to install it as an
+app, which puts its icon in the system's app list and search and lets you pin it to the taskbar or dock. The
+dashboard links to the panel too: its footer carries a Controller button whenever the dashboard does not itself
+live on the panel's port.
+
+The panel listens on 8080 by default, and `--port` moves it at start; the port control in its header moves the
+running panel to another port, and the page then reopens there (anything pinned to the old address keeps the old
+one). The server the panel starts takes its port from the config, and Basalt's own default for that port is 8080
+as well: with the panel on 8080, give the server another port. The panel refuses to start a server on its own port
+and says so.
 
 ## Profiles and config files
 

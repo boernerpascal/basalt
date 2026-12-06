@@ -35,6 +35,26 @@ one). The server the panel starts takes its port from the config, and Basalt's o
 as well: with the panel on 8080, give the server another port. The panel refuses to start a server on its own port
 and says so.
 
+## Putting it in the system menu (Linux)
+
+The system's app search lists installed applications, and a web page is not one. Two ways to get the panel into it:
+
+- A Chromium-based browser (Chrome, Edge) offers to install the page as an app; the manifest and icons are there, and
+  the installed app joins the app list, the search and the taskbar or dock.
+- Firefox cannot install web apps. Put a `.desktop` entry in `~/.local/share/applications` instead, pointing at your
+  tree, then run `update-desktop-database ~/.local/share/applications`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Basalt Controller
+Exec=/path/to/basalt/bin/basalt controller --open
+Icon=/path/to/basalt/serve/web/controller-icon-512.png
+Terminal=true
+```
+
+`Terminal=true` keeps the panel's log in a window; Ctrl+C there stops the panel, and with it the server it started.
+
 ## Profiles and config files
 
 - A profile is a version 2 Basalt config: `bin/basalt serve --config FILE` takes a saved profile as it is. Profiles

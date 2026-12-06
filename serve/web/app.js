@@ -295,6 +295,12 @@ document.addEventListener("keydown", e => {
   else if (k === "l") setTab("logs");
 });
 $("#ticker").addEventListener("click", () => setTab("logs"));
+// the control panel's door: it has an address of its own, so the button stays away from a dashboard on it
+const ctlOpen = $("#ctl-open");
+if (ctlOpen && location.port !== "8080") {
+  ctlOpen.hidden = false;
+  ctlOpen.addEventListener("click", () => window.open("http://127.0.0.1:8080/", "_blank", "noopener"));
+}
 function drawTabs(live, reqs, slots, total, G) {
   const n = live.queued || 0, active = slots.filter(s => s.is_processing).length;
   // while a slot runs, busy over all; otherwise the slot count, in grey

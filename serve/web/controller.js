@@ -311,7 +311,8 @@ function onFieldChange() {
   const port = Number(v("port"));
   setHint(byKey.port, Number.isInteger(port) && port === state.controller_port ? "err" : null,
           Number.isInteger(port) && port === state.controller_port
-            ? `That is the controller's own port (${state.controller_port}); the server needs another` : byKey.port.hint);
+            ? `That is the panel's own port (${state.controller_port}); give the server another, or move the panel with the port control in the header`
+            : byKey.port.hint);
   updateSummary();
   updateNotes();
 }
@@ -490,6 +491,26 @@ async function exportConfig(overwrite) {
   }
 }
 
+async function movePanel() {
+  if (busy) return;
+  const port = Number($("#panel-port").value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return showMsg("err", "the panel's port", ["a whole number 1..65535"]);
+  busy = true;
+  try {
+    const r = await api("POST", "/api/panel-port", { port });
+    if (r.moved) {
+      showMsg("ok", "the panel moves", [`http://${urlHost(location.hostname)}:${port}/ -- this page reopens there; a pinned icon keeps the old address`]);
+      setTimeout(() => { location.href = `http://${urlHost(location.hostname)}:${port}/`; }, 1600);
+    } else {
+      showMsg("ok", "already there", [`the panel listens on ${port}`]);
+    }
+  } catch (e) {
+    showMsg("err", "the panel cannot move", e.errors || [e.message]);
+  } finally {
+    busy = false;
+  }
+}
+
 /* ---- start, stop, the state ---- */
 async function startServer() {
   if (busy) return;
@@ -567,7 +588,8 @@ function renderState(st) {
   const live = st.endpoint && ["loading", "ready"].includes(s);
   $("#dash").hidden = !live;
   if (live) $("#dash").href = st.endpoint;
-  $("#where").textContent = st.controller_port ? `127.0.0.1:${st.controller_port}` : "";
+  const pp = $("#panel-port");
+  if (st.controller_port && document.activeElement !== pp) pp.value = String(st.controller_port);
   const meta = [];
   if (st.endpoint) meta.push(`API: ${st.endpoint}v1`);
   if (st.engine_bin) meta.push(`engine: ${st.engine_bin}${st.engine_bin_found ? "" : " (missing: build Basalt first)"}`);
@@ -626,6 +648,8 @@ function init() {
   $("#export").addEventListener("click", () => exportConfig(false));
   $("#start").addEventListener("click", startServer);
   $("#stop").addEventListener("click", stopServer);
+  $("#panel-move").addEventListener("click", movePanel);
+  $("#panel-port").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); movePanel(); } });
   $("#prof").addEventListener("change", async (ev) => {
     const name = ev.target.value;
     $("#del").disabled = !name;

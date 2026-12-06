@@ -1,8 +1,8 @@
 """The local control panel: a page on this PC only that configures a model pack, saves it as a profile and starts
 and stops `basalt serve`.
 
-    bin/basalt controller [--python PY] [--port 8090] [--data-dir DIR] [--engine-bin BIN] [--open]
-    python -m serve.controller [--port 8090] ...
+    bin/basalt controller [--python PY] [--port 8080] [--data-dir DIR] [--engine-bin BIN] [--open]
+    python -m serve.controller [--port 8080] ...
 
 The panel never runs a shell command, never uploads a model and never touches a process it did not start: it reads
 the config file the user names, resolves relative paths the way Basalt does, validates the result with Basalt's own
@@ -49,7 +49,7 @@ from serve.security import (LOOPBACK_NAMES, host_allowed, host_name, host_names_
 from serve.util.logbuf import LogBuffer  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 
-DEFAULT_PORT = 8090                  # the panel's own port; the server the panel starts defaults to 8080
+DEFAULT_PORT = 8080                  # the panel's own port; the server the panel starts takes its port from the config
 STOP_GRACE_S = 60.0                  # a graceful stop of the managed server; past it the process is ended
 HEALTH_EVERY_S = 1.0                 # how often the panel asks the managed server's /health
 BODY_MAX = 64 << 10                  # the largest request body the panel reads (Basalt's control routes use the same)
@@ -470,7 +470,55 @@ class Controller:
         self.logs = LogBuffer()
         self.managed = ManagedServer(self.logs, engine_bin)
         self.host_names = host_names_for(host)
-        self.lock = threading.Lock()
+        self.httpd: Server | None = None
+        self.handler = make_handler(self)
+        self._stop = threading.Event()
+        self._swap = threading.Lock()
+        self._http_thread: threading.Thread | None = None
+
+    # --- the panel's own listening socket -----------------------------------------
+    def serve(self) -> None:
+        """Listen and serve until shutdown(); the loop thread survives a port move."""
+        self.httpd = Server((self.host, self.port), self.handler)
+        self._http_thread = threading.Thread(target=self._serve_loop, daemon=True, name="panel-http")
+        self._http_thread.start()
+
+    def _serve_loop(self) -> None:
+        while not self._stop.is_set():
+            httpd = self.httpd
+            if httpd is None:
+                return
+            httpd.serve_forever(poll_interval=0.2)      # returns on shutdown(), a move or the stop
+
+    def wait(self) -> None:
+        while not self._stop.wait(0.2):
+            pass
+
+    def rebind_port(self, port: int) -> bool:
+        """Move the panel's own socket to `port` (the page then reopens there): False when it is taken or the
+        panel is stopping."""
+        if self._stop.is_set() or not port_free(self.host, port):
+            return False
+        with self._swap:
+            if self._stop.is_set():
+                return False
+            old, self.httpd = self.httpd, Server((self.host, port), self.handler)
+            self.port = port
+            old.shutdown()
+            old.server_close()
+        return True
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        with self._swap:
+            httpd, self.httpd = self.httpd, None
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        if self._http_thread is not None:
+            self._http_thread.join(timeout=5)
+
+    # --- what the page asks for ----------------------------------------------------
 
     def run_path(self, name: str) -> Path:
         return self.data_dir / "runs" / f"{name}.json"
@@ -528,7 +576,8 @@ class Controller:
             server = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
             host, port = str(server.get("host") or "127.0.0.1"), server.get("port")
             if isinstance(port, int) and not isinstance(port, bool) and port == self.port:
-                errors.append(f"port {port} is the controller's own port; the server needs another")
+                errors.append(f"port {port} is the panel's own port; give the server another port in the config, "
+                              "or move the panel with the port control in its header")
             elif not port_free(host if host not in ("0.0.0.0", "") else "", port):
                 errors.append(f"port {port} on {host} is already in use; it is not necessarily Basalt, and the "
                               "controller does not touch a process it did not start (change the port in the config)")
@@ -628,7 +677,8 @@ def make_handler(ctrl: Controller):
                 if path.startswith("/web/"):
                     return self._static(path[len("/web/"):], {".css": "text/css; charset=utf-8",
                                                               ".js": "text/javascript; charset=utf-8",
-                                                              ".svg": "image/svg+xml", ".png": "image/png"})
+                                                              ".svg": "image/svg+xml", ".png": "image/png",
+                                                              ".webmanifest": "application/manifest+json"})
                 if path.startswith("/fonts/"):
                     return self._static(path[len("/fonts/"):], {".woff2": "font/woff2"}, cache="max-age=86400",
                                         base=ROOT / "serve" / "web" / "fonts")
@@ -702,6 +752,17 @@ def make_handler(ctrl: Controller):
                         return self._json(200, {"status": ctrl.stop()})
                     except RuntimeError as e:
                         return self._json(409, {"error": {"message": str(e)}})
+                if path == "/api/panel-port":
+                    port = req.get("port")
+                    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+                        return self._json(400, {"errors": ["the panel's port is a whole number 1..65535"]})
+                    if port == ctrl.port:
+                        return self._json(200, {"port": port, "moved": False})
+                    if not port_free(ctrl.host, port):
+                        return self._json(409, {"error": {"message": f"port {port} on {ctrl.host} is already in use"}})
+                    # the answer goes out first; the socket moves a moment later so the reply can finish
+                    threading.Thread(target=_rebind_soon, args=(ctrl, port), daemon=True).start()
+                    return self._json(200, {"port": port, "moved": True})
                 if path == "/api/config/import":
                     target = req.get("path")
                     if not isinstance(target, str) or not target.strip():
@@ -762,6 +823,12 @@ def make_handler(ctrl: Controller):
     return Handler
 
 
+def _rebind_soon(ctrl: Controller, port: int) -> None:
+    time.sleep(0.3)
+    if not ctrl.rebind_port(port):
+        ctrl.logs.add("controller", f"warning: the panel stayed on port {ctrl.port}: {port} was taken or the stop came")
+
+
 def _split(target: str) -> tuple[str, str]:
     path, _, query = target.partition("?")
     return path.rstrip("/"), query
@@ -814,7 +881,7 @@ def main(argv=None) -> int:
     engine_bin = engine_bin_of(a.engine_bin)
     ctrl = Controller(a.host, a.port, data_dir, engine_bin)
     try:
-        httpd = Server((a.host, a.port), make_handler(ctrl))
+        ctrl.serve()
     except OSError as e:
         print(f"[controller] error: cannot listen on {a.host}:{a.port}: {e.strerror or e} "
               "(another program holds the port, or pass --port)", file=sys.stderr)
@@ -842,12 +909,12 @@ def main(argv=None) -> int:
     import atexit
     atexit.register(ctrl.managed.stop_sync)
     try:
-        httpd.serve_forever(poll_interval=0.2)
+        ctrl.wait()
     except KeyboardInterrupt:
         pass
     finally:
+        ctrl.shutdown()
         ctrl.managed.stop_sync()
-        httpd.server_close()
     return 0
 
 

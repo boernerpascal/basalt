@@ -2,6 +2,14 @@
    form, a summary strip and an output area. No motion beyond the dashboard's; reduced motion switches it off. */
 
 .ctl main { max-width: 1100px; display: flex; flex-direction: column; gap: 26px; padding: 30px var(--gut) 18px; }
+/* the panel's own port, in the header: the address it answers on, and the control that moves it */
+.ctl-port { display: flex; align-items: center; gap: 6px; flex: none; }
+.ctl-port input { width: 7ch; padding: 4px 6px; background: none; border: 0; border-bottom: 1px solid var(--raised);
+  font: 400 12px/1.4 var(--font-mono); color: var(--fg-2); }
+.ctl-port input:focus { outline: none; border-color: var(--accent); }
+.ctl-port input::-webkit-outer-spin-button, .ctl-port input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.ctl-port input { -moz-appearance: textfield; appearance: textfield; }
+.ctl-port .ctl-btn { min-height: 24px; padding: 0 9px; font-size: 11.5px; }
 .ctl .state[data-s="ready"] { color: var(--ok); }
 .ctl .state[data-s="starting"], .ctl .state[data-s="stopping"] { color: var(--fg-2); }
 .ctl .state[data-s="failed"] { color: var(--err); }

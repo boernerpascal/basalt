@@ -53,10 +53,12 @@ class Panel:
     """A controller and its HTTP server on a free loopback port, for the tests that drive the API."""
 
     def __init__(self, tmp: Path, engine_bin: str = "/nonexistent/basalt"):
-        self.port = free_port()
-        self.ctl = ctl.Controller("127.0.0.1", self.port, tmp / "data", engine_bin)
-        self.httpd = ctl.Server(("127.0.0.1", self.port), ctl.make_handler(self.ctl))
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.ctl = ctl.Controller("127.0.0.1", free_port(), tmp / "data", engine_bin)
+        self.ctl.serve()
+
+    @property
+    def port(self) -> int:
+        return self.ctl.port
 
     def request(self, method: str, path: str, body=None, headers=None) -> tuple[int, dict | str, http.client.HTTPResponse]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -76,8 +78,7 @@ class Panel:
         return r.status, obj, r
 
     def close(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        self.ctl.shutdown()
         self.ctl.managed.stop_sync(grace=5)
 
 
@@ -364,7 +365,7 @@ class Lifecycle(unittest.TestCase):
     def test_the_controllers_own_port_is_refused(self):
         with self.assertRaises(ValueError) as cm:
             self.ctl.start(make_cfg(self.model, self.ctl.port), "t", spawn_argv=self.spawn)
-        self.assertIn("controller's own port", str(cm.exception))
+        self.assertIn("panel's own port", str(cm.exception))
 
     def test_the_missing_engine_binary_is_named(self):
         with self.assertRaises(ValueError) as cm:
@@ -526,6 +527,45 @@ class HttpGuards(unittest.TestCase):
         self.assertEqual(code, 404)
         code, _, _ = self.panel.request("POST", "/api/nope", body={})
         self.assertEqual(code, 404)
+
+    def test_the_panel_moves_to_a_new_port(self):
+        old = self.panel.port
+        new = free_port()
+        code, body, _ = self.panel.request("POST", "/api/panel-port", body={"port": new})
+        self.assertEqual((code, body["moved"]), (200, True))
+        end = time.time() + 5
+        while time.time() < end:
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", new, timeout=2)
+                conn.request("GET", "/api/state")
+                r = conn.getresponse()
+                r.read()
+                conn.close()
+                if r.status == 200:
+                    break
+            except OSError:
+                time.sleep(0.2)
+        else:
+            self.fail("the panel never answered on the new port")
+        self.assertEqual(self.panel.ctl.port, new)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", old), timeout=2)
+
+    def test_the_panel_port_refusals(self):
+        squatter = socket.socket()
+        squatter.bind(("127.0.0.1", 0))
+        taken = squatter.getsockname()[1]
+        squatter.listen(1)
+        self.addCleanup(squatter.close)
+        code, _, _ = self.panel.request("POST", "/api/panel-port", body={"port": taken})
+        self.assertEqual(code, 409)
+        code, _, _ = self.panel.request("POST", "/api/panel-port", body={"port": "abc"})
+        self.assertEqual(code, 400)
+        code, _, _ = self.panel.request("POST", "/api/panel-port", body={},
+                                        headers={"Content-Type": "text/plain"})
+        self.assertEqual(code, 415)
+        code, body, _ = self.panel.request("POST", "/api/panel-port", body={"port": self.panel.port})
+        self.assertEqual((code, body["moved"]), (200, False))
 
 
 if __name__ == "__main__":

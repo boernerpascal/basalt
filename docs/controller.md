@@ -5,6 +5,8 @@ while it runs. It is not a monitor: the live figures and the hardware stay on th
 links to once the server answers; what the server says of itself lives in the panel's Logs page and the window's log
 view, which open at the newest line and follow it like a terminal.
 
+<p align="center"><img src="img/controller-overview.png" alt="The Basalt controller window" width="760"></p>
+
 ## Start it
 
 ```sh

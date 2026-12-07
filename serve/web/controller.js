@@ -253,6 +253,7 @@ function showPage(name) {
   for (const p of document.querySelectorAll(".ctl-page")) p.hidden = p.id !== "page-" + name;
   history.replaceState(null, "", "#" + name);
   $(".ctl-main").scrollTop = 0;
+  if (name === "logs") $("#log").scrollTop = $("#log").scrollHeight;   // a terminal opens at its newest line
   if (name === "logs" || ["starting", "loading", "stopping"].includes(state.state)) pollLogs();
 }
 

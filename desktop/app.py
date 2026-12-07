@@ -342,6 +342,8 @@ class PanelApp(Adw.Application):
                 btn.add_css_class("navactive")
             else:
                 btn.remove_css_class("navactive")
+        if name == "logs" and self.log_end_mark is not None:
+            self.log_view.scroll_mark_onscreen(self.log_end_mark)   # a terminal opens at its newest line
 
     def _card(self, *children) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)

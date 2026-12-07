@@ -24,7 +24,9 @@ class Api:
 
     def request(self, method: str, path: str, body=None):
         data = json.dumps(body).encode() if body is not None else None
-        headers = {"Content-Type": "application/json"} if data is not None else {}
+        # every mutation answers only JSON, and the panel's guard reads the header even where
+        # there is no body (a DELETE), as the web page's own client does
+        headers = {"Content-Type": "application/json"} if data is not None or method != "GET" else {}
         req = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=10) as r:

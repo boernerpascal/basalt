@@ -87,6 +87,18 @@ def kept_entries(base, fields) -> list[str]:
     return out
 
 
+def profile_rows(profiles: list[dict]) -> tuple[list[str], list[str]]:
+    """(the rows the combo shows, the profile name each row stands for): the first row is the unnamed settings.
+    A row's label carries the model and the port for the eye; the API and the run config take the name."""
+    labels = ["New settings (not saved)"]
+    names = [""]
+    for p in profiles:
+        tail = p.get("alias") or (p.get("model") or "no model").rsplit("/", 1)[-1]
+        labels.append(f"{p['name']} — {tail}:{p.get('port', 8080)}")
+        names.append(str(p.get("name") or ""))
+    return labels, names
+
+
 def placeholders(fields, model_info) -> dict:
     """What each field's placeholder says: the engine's default, or the pack's own sampling where it has one."""
     pack = (model_info or {}).get("sampling") or {}

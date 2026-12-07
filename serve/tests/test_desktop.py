@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from desktop import api as dapi  # noqa: E402
@@ -132,6 +133,29 @@ class ApiClient(unittest.TestCase):
             self.client.state()
         socket.create_connection(("127.0.0.1", moved), timeout=2).close()
 
+    def test_a_delete_reaches_the_panel_without_a_body(self):
+        """The panel's guard wants a JSON content type on every mutation, DELETE included: a delete that
+        carries no body must still carry the header, or the window's Delete and Forget refuse."""
+        cfg = make_cfg(str(self.dir / "m.basalt"), free_port(), alias="t")
+        self.client.save_profile("p", cfg)
+        self.client.register_model("R", cfg)
+        self.client.delete_profile("p")
+        self.client.forget_model("R")
+        self.assertEqual(self.client.profiles(), [])
+        self.assertEqual(self.client.models()["models"], [])
+
+
+class ProfileRows(unittest.TestCase):
+    def test_the_rows_label_and_the_names_are_kept_apart(self):
+        profiles = [{"name": "my profile", "alias": "qwen4", "model": "/x/y.qwen.basalt", "port": 8081},
+                    {"name": "bare", "model": "/x/z.basalt"}]
+        labels, names = forms.profile_rows(profiles)
+        self.assertEqual(labels[0], "New settings (not saved)")
+        self.assertEqual(names[0], "")
+        self.assertEqual(names[1:], ["my profile", "bare"])
+        self.assertEqual(labels[1], "my profile — qwen4:8081")
+        self.assertEqual(labels[2], "bare — z.basalt:8080")
+
 
 class WebLauncher(unittest.TestCase):
     """The --web launcher: attached, it opens the running panel and leaves it alone; a panel it starts dies with
@@ -142,16 +166,77 @@ class WebLauncher(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(__file__).resolve().parents[2]
 
-    def run_web(self, port, timeout=40):
+    def run_web(self, port, timeout=40, **env_extra):
         env = dict(os.environ, BROWSER="/bin/true")        # never open a real browser in a test
+        env.update({k: str(v) for k, v in env_extra.items()})
         return subprocess.run([sys.executable, "-m", "desktop", "--web", "--port", str(port)],
                               cwd=str(self.root), env=env, capture_output=True, text=True, timeout=timeout)
+
+    def write_stub(self, body: str) -> Path:
+        stub = Path(self.tmp.name) / "stub_engine"
+        stub.write_text("#!/bin/sh\n" + body + "\n")
+        stub.chmod(stub.stat().st_mode | 0o111)
+        return stub
 
     def wait_up(self, port):
         end = time.time() + 20
         while time.time() < end and dmain.probe(f"http://127.0.0.1:{port}/api/state") is None:
             time.sleep(0.3)
         return dmain.probe(f"http://127.0.0.1:{port}/api/state") is not None
+
+    def test_the_launcher_shows_what_the_panel_said(self):
+        """A panel that refuses to start is a cause the user can act on; the launcher must pass its own
+        words on instead of a generic guess."""
+        root = Path(self.tmp.name) / "fakeroot"
+        (root / "bin").mkdir(parents=True)
+        stub = root / "bin" / "basalt"
+        stub.write_text("#!/bin/sh\necho '[controller] error: Python 3.12 or newer is required'\nexit 2\n")
+        stub.chmod(stub.stat().st_mode | 0o111)
+        with mock.patch.object(dmain, "ROOT", root):
+            with self.assertRaises(SystemExit) as cm:
+                dmain.start_panel(free_port())
+        self.assertIn("Python 3.12 or newer is required", str(cm.exception))
+
+    def test_the_launcher_reads_the_port_the_panel_says_it_listens_on(self):
+        """The panel may move off the asked port; the launcher takes the port from its own words, IPv4 or a
+        bracketed IPv6 host."""
+        port = free_port()
+        root = Path(self.tmp.name) / "fakeroot2"
+        (root / "bin").mkdir(parents=True)
+        stub = root / "bin" / "basalt"
+        stub.write_text(f"#!/bin/sh\necho '[controller] listening on http://127.0.0.1:{port}/'\nsleep 5\n")
+        stub.chmod(stub.stat().st_mode | 0o111)
+        with mock.patch.object(dmain, "ROOT", root):
+            proc, got = dmain.start_panel(port)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        self.assertEqual(got, port)
+        m = dmain.LISTENING.search("[controller] listening on http://[::1]:8081/")
+        self.assertEqual(m.group(1), "8081")
+
+    def test_a_later_window_finds_the_daemon_panel_of_this_pc(self):
+        """A daemon panel that moved off the port asked for stays findable through the address it leaves in
+        the data dir: a later window attaches instead of starting a second panel beside the first."""
+        xdg = Path(self.tmp.name) / "xdg"
+        data = xdg / "basalt" / "controller"
+        data.mkdir(parents=True)
+        cport = free_port()
+        from serve import controller as ctl
+        c = ctl.Controller("127.0.0.1", cport, data, "/nonexistent/basalt")
+        c.serve()
+        self.addCleanup(lambda: (c.shutdown(), c.managed.stop_sync(grace=5)))
+        marker = Path(self.tmp.name) / "started"
+        stub = self.write_stub(f"touch {marker}")
+        held = socket.socket()                             # bound and never answered: the launcher finds
+        held.bind(("127.0.0.1", 0))                        # nothing there and starts no panel beside the
+        self.addCleanup(held.close)                        # recorded one
+        free = held.getsockname()[1]
+        r = subprocess.run([sys.executable, "-m", "desktop", "--web", "--port", str(free),
+                            "--engine-bin", str(stub)],
+                           cwd=str(self.root), env=dict(os.environ, BROWSER="/bin/true", XDG_DATA_HOME=str(xdg)),
+                           capture_output=True, text=True, timeout=40)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"http://127.0.0.1:{cport}", r.stdout)
+        self.assertFalse(marker.exists(), "a second panel was started beside the recorded one")
 
     def test_web_attaches_and_leaves_the_panel_alone(self):
         port = free_port()
@@ -165,13 +250,14 @@ class WebLauncher(unittest.TestCase):
                 ctl.wait(timeout=10)
         self.addCleanup(cleanup)
         self.assertTrue(self.wait_up(port), "the test's own panel never came up")
-        r = self.run_web(port)
+        r = self.run_web(port, XDG_DATA_HOME=str(Path(self.tmp.name) / "xdg"))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIsNone(ctl.poll())                      # the running panel was not touched
 
     def test_a_panel_web_started_stays_after_its_launcher_and_ends_when_idle(self):
         port = free_port()
-        env = dict(os.environ, BROWSER="/bin/true", BASALT_CTL_IDLE_S="2")
+        env = dict(os.environ, BROWSER="/bin/true", BASALT_CTL_IDLE_S="2",
+                   XDG_DATA_HOME=str(Path(self.tmp.name) / "xdg"))
         proc = subprocess.Popen([sys.executable, "-m", "desktop", "--web", "--port", str(port)],
                                 cwd=str(self.root), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         proc.wait(timeout=30)                       # the launcher leaves at once: the panel is a daemon now

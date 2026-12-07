@@ -4,7 +4,8 @@ the browser's window is the expensive one, this is not.
 
 Design: the dashboard's language in a desktop window -- the deep basalt ground, the ember accent, Geist where the
 system has it -- with the web page's own field definitions (the panel's /api/fields) as the single source of the
-form. The window attaches to a panel that already runs, or starts one and ends it with itself.
+form. The window attaches to a panel that already runs on this PC, or starts one as its daemon: closing the window
+leaves the panel and the server it started on, and the next window attaches to that panel.
 """
 from __future__ import annotations
 
@@ -128,6 +129,8 @@ class PanelApp(Adw.Application):
         self.grids: dict[str, Gtk.Widget] = {}
         self.rebuilding_profiles = False
         self.port_warn_dismissed = False
+        self.profile_names: list[str] = [""]
+        self._close_confirmed = False
         self.log_cursor = 0
         self.log_lines = 0
         self.state_text = "stopped"
@@ -246,7 +249,7 @@ class PanelApp(Adw.Application):
         """Closing the window while the server runs says so first: the model stays in the background, and the
         Stop button -- or a later window -- is the way to end it. True keeps the window until answered."""
         st = self.last_state or {}
-        if st.get("state") not in ("starting", "loading", "ready", "stopping"):
+        if self._close_confirmed or st.get("state") not in ("starting", "loading", "ready", "stopping"):
             return False
         dlg = Adw.MessageDialog(transient_for=win, heading="Basalt keeps running",
                                 body=f"Closing this window does not stop the server: it stays in the background "
@@ -255,7 +258,13 @@ class PanelApp(Adw.Application):
         dlg.add_response("cancel", "Cancel")
         dlg.add_response("close", "Close anyway")
         dlg.set_default_response("cancel")
-        dlg.connect("response", lambda d, r, w=win: (d.destroy(), w.close() if r == "close" else None))
+
+        def answered(d, r, w=win):
+            d.destroy()
+            if r == "close":
+                self._close_confirmed = True           # a second close-request must not ask again
+                w.close()
+        dlg.connect("response", answered)
         dlg.present()
         return True
 
@@ -888,10 +897,14 @@ class PanelApp(Adw.Application):
         self.port_warn_dismissed = True
         self.warn_box.set_visible(False)
 
+    def _profile_name(self, row: int) -> str:
+        """The profile name the combo's row stands for; the first row stands for none."""
+        return self.profile_names[row] if 0 <= row < len(self.profile_names) else ""
+
     def _profile_changed(self, combo):
         if self.rebuilding_profiles:
             return
-        name = combo.get_active_text() or ""
+        name = self._profile_name(combo.get_active())
         self.del_btn.set_sensitive(bool(name))
         if not name:
             self._apply_config(self.defaults if self.defaults else {"version": 2, "models": [{}]})
@@ -938,7 +951,7 @@ class PanelApp(Adw.Application):
         self._refresh_profiles(select=name)
 
     def _delete_profile(self, _btn):
-        name = self.prof_combo.get_active_text() or ""
+        name = self._profile_name(self.prof_combo.get_active())
         if not name:
             return
         dlg = Adw.MessageDialog(transient_for=self.window, heading="Delete profile",
@@ -968,19 +981,17 @@ class PanelApp(Adw.Application):
             profiles = self.api.profiles()
         except ApiError:
             return
-        keep = self.prof_combo.get_active_text() or ""
-        names = ["New settings (not saved)"]
-        for p in profiles:
-            tail = p.get("alias") or (p.get("model") or "no model").rsplit("/", 1)[-1]
-            names.append(f"{p['name']} — {tail}:{p.get('port', 8080)}")
+        keep = self._profile_name(self.prof_combo.get_active())
+        labels, names = forms.profile_rows(profiles)
+        self.profile_names = names
         self.rebuilding_profiles = True
         self.prof_combo.remove_all()
-        for n in names:
+        for n in labels:
             self.prof_combo.append_text(n)
         want = select if select is not None else keep
         self.prof_combo.set_active(names.index(want) if want in names else 0)
         self.rebuilding_profiles = False
-        self.del_btn.set_sensitive(bool(self.prof_combo.get_active_text()))
+        self.del_btn.set_sensitive(bool(self._profile_name(self.prof_combo.get_active())))
 
     def _import_config(self, _btn):
         path = self.imp_entry.get_text().strip()
@@ -1070,7 +1081,7 @@ class PanelApp(Adw.Application):
         if not self.widgets["model"].get_text().strip():
             return self._say("err", "name the model file first")
         self.busy = True
-        name = self.prof_combo.get_active_text() or self.name_entry.get_text().strip()
+        name = self._profile_name(self.prof_combo.get_active()) or self.name_entry.get_text().strip()
         self._thread(lambda: self._start_work(cfg, name))
 
     def _start_work(self, cfg, name):

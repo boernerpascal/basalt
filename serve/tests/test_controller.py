@@ -102,9 +102,85 @@ class NamesAndDirs(unittest.TestCase):
             self.assertEqual(str(ctl.data_dir_of(None)), str(Path("/appdata/Basalt/controller")))
         self.assertEqual(ctl.data_dir_of("/given/dir"), Path("/given/dir"))
 
+    def test_a_profile_with_a_hand_edited_models_block_does_not_raise(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / "data"
+            (data / "profiles").mkdir(parents=True)
+            (data / "profiles" / "hand-made.json").write_text(json.dumps(
+                {"version": 2, "models": {"not": "a list"}, "server": {"port": 9999}}))
+            (data / "profiles" / "fine.json").write_text(json.dumps(
+                {"version": 2, "models": [{"model": "/m.basalt"}], "server": {"port": 8080}}))
+            c = ctl.Controller("127.0.0.1", free_port(), data, "/nonexistent/basalt")
+            by_name = {p["name"]: p for p in c.profiles()}
+            self.assertIn("fine", by_name)
+            self.assertEqual(by_name["fine"]["port"], 8080)
+            # the hand-edited one does not crash the listing; it is listed, with no entry to read
+            self.assertIn("hand-made", by_name)
+            self.assertNotIn("error", by_name["hand-made"])
+
     def test_engine_bin_default(self):
         self.assertEqual(ctl.engine_bin_of("/given/bin"), "/given/bin")
         self.assertTrue(ctl.engine_bin_of(None).startswith(str(ROOT)))
+
+
+class StartFixes(unittest.TestCase):
+    """The fixes: a string port is what Basalt accepts and the panel must not refuse, a relative model path is
+    made absolute against the panel's cwd before the run config is written, and the browser is aimed at the port
+    the panel actually listens on."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "m.basalt").write_bytes(b"\x00" * 16)
+        self.model = str(self.dir / "m.basalt")
+        self.ctl = ctl.Controller("127.0.0.1", free_port(), self.dir / "data", "/nonexistent/basalt")
+        self.spawn = [sys.executable, FAKE, "--config", "{config}"]
+        self.addCleanup(lambda: self.ctl.managed.stop_sync(grace=5))
+
+    def test_a_string_port_is_checked_and_starts(self):
+        port = free_port()
+        cfg = {"version": 2, "models": [{"model": self.model}],
+              "engine": {"fake-load-seconds": 0.2},
+              "server": {"host": "127.0.0.1", "port": str(port)}}
+        self.assertEqual(ctl.validate_config(cfg, self.dir / "runs"), [])
+        self.ctl.start(cfg, "t", spawn_argv=self.spawn)
+        self.assertEqual(self.ctl.managed.port, port)
+
+    def test_a_relative_model_path_is_made_absolute_before_the_run_config_is_written(self):
+        (self.dir / "packs").mkdir()
+        (self.dir / "packs" / "m.basalt").write_bytes(b"\x00" * 16)
+        old_cwd = Path.cwd()
+        os.chdir(self.dir)
+        try:
+            cfg = {"version": 2, "models": [{"model": "packs/m.basalt"}],
+                   "engine": {"fake-load-seconds": 0.2},
+                   "server": {"host": "127.0.0.1", "port": free_port()}}
+            self.ctl.start(cfg, "t", spawn_argv=self.spawn)
+            run = json.loads((self.dir / "data" / "runs" / "t.json").read_text(encoding="utf-8"))
+            model = run["models"][0]["model"]
+            self.assertTrue(Path(model).is_absolute(), model)
+            self.assertEqual(model, str(self.dir / "packs" / "m.basalt"))
+        finally:
+            os.chdir(old_cwd)
+
+    def test_the_saved_profile_holds_absolute_paths(self):
+        old_cwd = Path.cwd()
+        os.chdir(self.dir)
+        try:
+            cfg = {"version": 2, "models": [{"model": "m.basalt"}],
+                   "server": {"host": "127.0.0.1", "port": free_port()}}
+            self.ctl.save_profile("p", cfg)
+            saved = json.loads((self.dir / "data" / "profiles" / "p.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["models"][0]["model"], str(self.dir / "m.basalt"))
+        finally:
+            os.chdir(old_cwd)
+
+    def test_the_browser_opens_the_port_the_panel_actually_listens_on(self):
+        opened = []
+        with mock.patch("webbrowser.open", lambda url: opened.append(url)):
+            ctl.open_browser("127.0.0.1", 8081)
+        self.assertEqual(opened, ["http://127.0.0.1:8081/"])
 
 
 class PathResolution(unittest.TestCase):
@@ -641,6 +717,12 @@ class HttpGuards(unittest.TestCase):
         self.assertEqual(code, 404)
         code, _, _ = self.panel.request("POST", "/api/nope", body={})
         self.assertEqual(code, 404)
+
+    def test_a_garbage_log_cursor_is_a_400(self):
+        code, body, _ = self.panel.request("GET", "/api/logs?after=banana&limit=lots")
+        self.assertEqual(code, 400)
+        code, body, _ = self.panel.request("GET", "/api/logs?after=1&limit=10")
+        self.assertEqual(code, 200)
 
     def test_the_panel_moves_to_a_new_port(self):
         old = self.panel.port

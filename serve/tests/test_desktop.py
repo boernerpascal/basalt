@@ -90,6 +90,34 @@ class FormLogic(unittest.TestCase):
         self.assertEqual(quiet, {})
 
 
+class ComboExtras(unittest.TestCase):
+    def test_a_known_value_is_kept_as_is(self):
+        options = [["", "default"], ["fp16", "fp16"], ["int8", "int8"]]
+        values, extra = forms.combo_extras(options, "int8")
+        self.assertEqual(values, ["", "fp16", "int8"])
+        self.assertFalse(extra)
+
+    def test_an_empty_value_adds_nothing(self):
+        options = [["", "default"], ["fp16", "fp16"]]
+        values, extra = forms.combo_extras(options, "")
+        self.assertEqual(values, ["", "fp16"])
+        self.assertFalse(extra)
+
+    def test_an_out_of_list_value_stays_appended_at_the_end(self):
+        options = [["", "default"], ["fp16", "fp16"], ["int8", "int8"]]
+        values, extra = forms.combo_extras(options, "q8_0")
+        self.assertEqual(values, ["", "fp16", "int8", "q8_0"])
+        self.assertTrue(extra)
+
+    def test_the_gpu_mode_warning_names_every_card_not_every_cards(self):
+        warn = forms.field_warnings({"model": "/m", "gpu": "all"}, None, 8080)
+        self.assertEqual(warn["gpu-mode"][0], "err")
+        self.assertIn("every card", warn["gpu-mode"][1])
+        self.assertNotIn("every cards", warn["gpu-mode"][1])
+        warn = forms.field_warnings({"model": "/m", "gpu": "0,1"}, None, 8080)
+        self.assertIn("2 cards", warn["gpu-mode"][1])
+
+
 class ApiClient(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -238,8 +238,9 @@ function onFieldChange() {
   // the GPU rules Basalt checks at start
   const gpu = v("gpu"), mode2 = v("gpu-mode");
   const cards = gpu === "all" ? -1 : gpu ? gpu.split(",").filter(Boolean).length : 1;
-  setHint(byKey["gpu-mode"], cards > 1 && !mode2 ? "err" : null,
-          cards > 1 && !mode2 ? `gpu names ${cards === -1 ? "every card" : cards + " cards"}: Basalt needs a gpu-mode (peer, split, tensor or pool)` : byKey["gpu-mode"].hint);
+  const many = cards !== 1;
+  setHint(byKey["gpu-mode"], many && !mode2 ? "err" : null,
+          many && !mode2 ? `gpu names ${cards === -1 ? "every card" : cards + " cards"}: Basalt needs a gpu-mode (peer, split, tensor or pool)` : byKey["gpu-mode"].hint);
   // the server's address
   const host = v("host");
   setHint(byKey.host, host && !["127.0.0.1", "localhost", "::1"].includes(host) ? "warn" : null,

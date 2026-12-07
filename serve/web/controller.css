@@ -28,7 +28,7 @@
   border-radius: 999px; background: var(--surface); }
 .ctl-status .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--fg-3); flex: none; }
 .ctl-status[data-s="ready"] .dot { background: var(--ok); }
-.ctl-status[data-s="starting"], .ctl-status[data-s="loading"], .ctl-status[data-s="stopping"] .dot { background: var(--warn); }
+.ctl-status[data-s="starting"] .dot, .ctl-status[data-s="loading"] .dot, .ctl-status[data-s="stopping"] .dot { background: var(--warn); }
 .ctl-status[data-s="starting"] .dot, .ctl-status[data-s="loading"] .dot, .ctl-status[data-s="stopping"] .dot {
   animation: ctl-pulse 1.5s ease-in-out infinite; }
 .ctl-status[data-s="failed"] .dot { background: var(--err); }

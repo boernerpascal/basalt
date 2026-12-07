@@ -87,6 +87,16 @@ def kept_entries(base, fields) -> list[str]:
     return out
 
 
+def combo_extras(options: list[list], value: str) -> tuple[list[str], bool]:
+    """(the values a select/tri combo holds, whether the value is an extra one appended at the end). A value the
+    option list does not offer stays offered, as the web page does: an imported setting keeps its place and its
+    text, and the form never loses it on the way back to the config."""
+    values = [v for v, _t in options]
+    if value and value not in values:
+        return [*values, value], True
+    return values, False
+
+
 def profile_rows(profiles: list[dict]) -> tuple[list[str], list[str]]:
     """(the rows the combo shows, the profile name each row stands for): the first row is the unnamed settings.
     A row's label carries the model and the port for the eye; the API and the run config take the name."""
@@ -151,8 +161,9 @@ def field_warnings(values: dict, model_info, panel_port) -> dict:
     gpu = str(values.get("gpu") or "").strip()
     mode = str(values.get("gpu-mode") or "").strip()
     cards = -1 if gpu == "all" else (len([x for x in gpu.split(",") if x]) if gpu else 1)
-    if cards > 1 and not mode:
-        out["gpu-mode"] = ("err", f"gpu names {cards if cards > 0 else 'every'} cards: Basalt needs a gpu-mode "
+    if cards != 1 and not mode:
+        what = "every card" if cards < 0 else f"{cards} cards"
+        out["gpu-mode"] = ("err", f"gpu names {what}: Basalt needs a gpu-mode "
                                   "(peer, split, tensor or pool)")
     host = str(values.get("host") or "").strip()
     if host and host not in ("127.0.0.1", "localhost", "::1"):

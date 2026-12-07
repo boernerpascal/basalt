@@ -25,6 +25,7 @@ import signal
 import socket
 import struct
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -160,6 +161,12 @@ def say(text: str) -> None:
         sys.stdout = open(os.devnull, "w")
 
 
+def open_browser(host: str, port: int) -> None:
+    """Open the controller in the browser once it listens; the port is the one the panel actually listens on."""
+    import webbrowser
+    webbrowser.open(f"http://{url_host(host)}:{port}/")
+
+
 def panel_addr_path(data_dir: Path) -> Path:
     """The file the panel leaves its listening address in, so a later window of this PC finds a daemon panel
     that moved away from the port it asked for instead of starting a second one beside it."""
@@ -203,6 +210,33 @@ def profile_path(data_dir: Path, name) -> Path:
         raise ValueError(f"{name!r} is not a profile name: 1..64 letters, digits, dots, dashes or underscores, "
                          "starting with a letter or digit")
     return data_dir / "profiles" / f"{name}.json"
+
+
+def _config_port(asked) -> int | None:
+    """The config's server port as an int (Basalt's own 8080 when the config omits it), or None when the value is not
+    one this panel can check. Basalt's own parser refuses an out-of-range port first; this is only a safety net."""
+    if asked is None or asked == "":
+        return 8080
+    if isinstance(asked, bool):
+        return None
+    if isinstance(asked, int):
+        port = asked
+    elif isinstance(asked, str) and asked.strip().isdigit():
+        port = int(asked.strip())
+    else:
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    return port
+
+
+def resolve_form_paths(cfg, base: Path | None = None) -> list[str]:
+    """The form's config made portable: relative model/tokenizer/image-dir paths made absolute against the panel's
+    cwd (the same rule the panel's own file checks use), so the run config written under runs/ and the saved
+    profile resolve exactly the way Basalt resolves them. Absolute paths are untouched."""
+    if not isinstance(cfg, dict):
+        return []
+    return resolve_paths(cfg, base or Path.cwd())
 
 
 def resolve_paths(cfg: dict, base: Path) -> list[str]:
@@ -260,11 +294,19 @@ def read_json_file(path: str | Path, limit: int = IMPORT_MAX) -> dict:
 
 
 def write_json_file(path: Path, obj: dict, *, overwrite: bool = False) -> None:
-    """`obj` as UTF-8 JSON to `path`, its parents made; FileExistsError unless `overwrite`."""
+    """`obj` as UTF-8 JSON to `path`, its parents made; FileExistsError unless `overwrite`. The write goes to a
+    temporary sibling and replaces `path`, so a kill mid-write leaves the old file or none, never a torn one."""
     if path.exists() and not overwrite:
         raise FileExistsError(str(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    fd, tmpname = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmpname, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmpname)
 
 
 _parser = None
@@ -440,7 +482,10 @@ class ManagedServer:
             write_json_file(run_path, cfg, overwrite=True)
             server = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
             self.host = str(server.get("host") or "127.0.0.1")
-            self.port = int(server.get("port") or 8080)
+            asked = server.get("port")
+            self.port = _config_port(asked)
+            if self.port is None:
+                raise ValueError(f"the server's port is not a whole number 1..65535: {asked!r}")
             self.cfg, self.name = cfg, name
             self.state, self.error, self.exit_code = "starting", "", None
             self.load, self._loaded_seen, self._stop_requested, self._stopping = {}, False, False, False
@@ -757,8 +802,9 @@ class Controller:
             item = {"name": f.stem}
             try:
                 cfg = read_json_file(f)
-                entry = (cfg.get("models") or [{}])[0]
-                server = cfg.get("server") or {}
+                models = cfg.get("models")
+                entry = models[0] if isinstance(models, list) and models and isinstance(models[0], dict) else {}
+                server = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
                 item.update(model=entry.get("model"), alias=entry.get("alias"), host=server.get("host", "127.0.0.1"),
                             port=server.get("port", 8080))
             except ValueError as e:
@@ -777,6 +823,9 @@ class Controller:
 
     def save_profile(self, name, cfg) -> Path:
         path = profile_path(self.data_dir, name)
+        if isinstance(cfg, dict):
+            cfg = json.loads(json.dumps(cfg))
+            resolve_form_paths(cfg)                    # the profile stands by itself: paths absolute
         write_json_file(path, cfg, overwrite=True)
         return path
 
@@ -824,6 +873,9 @@ class Controller:
         name = str(name or "").strip()
         if not name:
             raise ValueError("a registered model needs a name")
+        if isinstance(cfg, dict):
+            cfg = json.loads(json.dumps(cfg))
+            resolve_form_paths(cfg)                    # the registry stands by itself: paths absolute
         errors = validate_config(cfg, self.data_dir / "runs")
         if errors:
             raise ValueError("\n".join(errors))
@@ -847,15 +899,20 @@ class Controller:
         return kept
 
     def start(self, cfg, name: str, *, spawn_argv=None) -> None:
-        """Validate, then start the managed server on the config. ValueError carries the panel's messages (Basalt's
-        own where they exist); RuntimeError the state's."""
+        """Resolve the paths the form typed, validate, then start the managed server on the config. ValueError carries
+        the panel's messages (Basalt's own where they exist); RuntimeError the state's."""
+        if isinstance(cfg, dict):
+            cfg = json.loads(json.dumps(cfg))          # take our own copy: the run config is written from it
+            resolve_form_paths(cfg)                    # absolute paths, the rule Basalt will apply
         errors = validate_config(cfg, self.data_dir / "runs")
         if not errors:
             server = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
             host = str(server.get("host") or "127.0.0.1")
             asked = server.get("port")
-            port = asked if isinstance(asked, int) and not isinstance(asked, bool) and asked > 0 else 8080
-            if port == self.port:
+            port = _config_port(asked)
+            if port is None:
+                errors.append(f"the server's port is not a whole number 1..65535: {asked!r}")
+            elif port == self.port:
                 errors.append(f"port {port} is the panel's own port; give the server another port in the config, "
                               "or move the panel with the port control in its header")
             elif not port_free(host if host not in ("0.0.0.0", "") else "", port):
@@ -982,8 +1039,11 @@ def make_handler(ctrl: Controller):
                         return self._json(404, {"error": {"message": str(e)}})
                 if path == "/api/logs":
                     q = _query(query)
-                    after = int(q.get("after", ["0"])[0] or 0)
-                    limit = min(500, max(0, int(q.get("limit", ["200"])[0] or 200)))
+                    try:
+                        after = int(q.get("after", ["0"])[0] or 0)
+                        limit = min(500, max(0, int(q.get("limit", ["200"])[0] or 200)))
+                    except (ValueError, TypeError):
+                        return self._json(400, {"error": {"message": "after and limit are whole numbers"}})
                     lines, last = ctrl.logs.since(after, limit)
                     return self._json(200, {"lines": lines, "last": last})
                 if path == "/api/model-info":
@@ -1199,8 +1259,7 @@ def main(argv=None) -> int:
             "or pass --engine-bin")
     say("the server it starts stops with the controller")
     if a.open:
-        import webbrowser
-        webbrowser.open(f"http://{url_host(a.host)}:{a.port}/")
+        open_browser(a.host, ctrl.port)
 
     def on_signal(signum, frame):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)

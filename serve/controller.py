@@ -46,6 +46,7 @@ from serve.engine import lifeline  # noqa: E402
 from serve.engine.modelfile import sampling_defaults  # noqa: E402
 from serve.engine.vision import check_gpu  # noqa: E402
 from serve.models import dialect_for  # noqa: E402
+from serve.paths import data_dir_of  # noqa: E402,F401  (also the window's rule for finding a panel of this PC)
 from serve.security import (LOOPBACK_NAMES, host_allowed, host_name, host_names_for, loopback_peer, peer_of,  # noqa: E402
                             url_host)
 from serve.util.logbuf import LogBuffer  # noqa: E402
@@ -159,15 +160,34 @@ def say(text: str) -> None:
         sys.stdout = open(os.devnull, "w")
 
 
-def data_dir_of(arg: str | None) -> Path:
-    """Where profiles and run configs live: --data-dir, else this PC's per-user data folder."""
-    if arg:
-        return Path(arg).expanduser().resolve()
-    if WINDOWS:
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "Basalt" / "controller"
-    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
-    return Path(base) / "basalt" / "controller"
+def panel_addr_path(data_dir: Path) -> Path:
+    """The file the panel leaves its listening address in, so a later window of this PC finds a daemon panel
+    that moved away from the port it asked for instead of starting a second one beside it."""
+    return data_dir / "panel.json"
+
+
+def write_panel_addr(data_dir: Path, host: str, port: int) -> None:
+    """Record where this panel listens. Best effort: a data dir that cannot be written loses the discovery
+    and nothing else."""
+    try:
+        panel_addr_path(data_dir).write_text(json.dumps({"host": host, "port": port, "pid": os.getpid()}) + "\n",
+                                             encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_panel_addr(data_dir: Path) -> None:
+    """Remove the address file when this process wrote it; a file a later panel wrote is left alone."""
+    path = panel_addr_path(data_dir)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict) and data.get("pid") == os.getpid():
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def engine_bin_of(arg: str | None) -> str:
@@ -650,6 +670,7 @@ class Controller:
         self.seed_models()
         self.httpd, self.port, self.port_warning = bind_panel(self.host, self.port,
                                                               lambda addr: Server(addr, self.handler))
+        write_panel_addr(self.data_dir, self.host, self.port)
         self._http_thread = threading.Thread(target=self._serve_loop, daemon=True, name="panel-http")
         self._http_thread.start()
         if self.daemon:
@@ -688,6 +709,7 @@ class Controller:
             old, self.httpd = self.httpd, Server((self.host, port), self.handler)
             self.port = port
             self.port_warning = ""                      # the move answered it
+            write_panel_addr(self.data_dir, self.host, port)
             old.shutdown()
             old.server_close()
         return True
@@ -701,6 +723,7 @@ class Controller:
             httpd.server_close()
         if self._http_thread is not None:
             self._http_thread.join(timeout=5)
+        clear_panel_addr(self.data_dir)
 
     # --- what the page asks for ----------------------------------------------------
 
@@ -829,8 +852,10 @@ class Controller:
         errors = validate_config(cfg, self.data_dir / "runs")
         if not errors:
             server = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
-            host, port = str(server.get("host") or "127.0.0.1"), server.get("port")
-            if isinstance(port, int) and not isinstance(port, bool) and port == self.port:
+            host = str(server.get("host") or "127.0.0.1")
+            asked = server.get("port")
+            port = asked if isinstance(asked, int) and not isinstance(asked, bool) and asked > 0 else 8080
+            if port == self.port:
                 errors.append(f"port {port} is the panel's own port; give the server another port in the config, "
                               "or move the panel with the port control in its header")
             elif not port_free(host if host not in ("0.0.0.0", "") else "", port):

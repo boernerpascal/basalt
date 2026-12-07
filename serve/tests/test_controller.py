@@ -21,6 +21,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve import controller as ctl  # noqa: E402
+from serve import paths  # noqa: E402
 from serve.util.logbuf import LogBuffer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -97,7 +98,7 @@ class NamesAndDirs(unittest.TestCase):
     def test_data_dir_default(self):
         with mock.patch.dict(os.environ, {"XDG_DATA_HOME": "/xdg"}, clear=False):
             self.assertEqual(ctl.data_dir_of(None), Path("/xdg/basalt/controller"))
-        with mock.patch.dict(os.environ, {"LOCALAPPDATA": "/appdata"}, clear=False), mock.patch.object(ctl, "WINDOWS", True):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": "/appdata"}, clear=False), mock.patch.object(paths, "WINDOWS", True):
             self.assertEqual(str(ctl.data_dir_of(None)), str(Path("/appdata/Basalt/controller")))
         self.assertEqual(ctl.data_dir_of("/given/dir"), Path("/given/dir"))
 
@@ -404,6 +405,32 @@ class Lifecycle(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             self.ctl.start(make_cfg(self.model, free_port()), "t")
         self.assertIn("engine binary is missing", str(cm.exception))
+
+    def test_a_config_without_a_port_is_checked_against_basalt_s_default(self):
+        """An omitted server port means Basalt's own default, 8080; the check must name that port, never None."""
+        if ctl.port_free("127.0.0.1", 8080):
+            squatter = socket.socket()
+            squatter.bind(("127.0.0.1", 8080))
+            squatter.listen(1)
+            self.addCleanup(squatter.close)
+        cfg = {"version": 2, "models": [{"model": self.model}], "engine": {},
+               "server": {"host": "127.0.0.1"}}
+        with self.assertRaises(ValueError) as cm:
+            self.ctl.start(cfg, "t", spawn_argv=self.spawn)
+        self.assertIn("port 8080", str(cm.exception))
+        self.assertNotIn("None", str(cm.exception))
+
+    def test_the_panel_records_its_address_and_clears_it(self):
+        c = ctl.Controller("127.0.0.1", free_port(), self.dir / "addr", "/nonexistent/basalt")
+        c.serve()
+        addr = ctl.panel_addr_path(self.dir / "addr")
+        self.assertEqual(json.loads(addr.read_text())["port"], c.port)
+        self.assertEqual(json.loads(addr.read_text())["pid"], os.getpid())
+        new = free_port()
+        self.assertTrue(c.rebind_port(new))
+        self.assertEqual(json.loads(addr.read_text())["port"], new)
+        c.shutdown()
+        self.assertFalse(addr.exists())
 
     def test_only_the_child_is_stopped(self):
         stranger = socket.socket()

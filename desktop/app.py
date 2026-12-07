@@ -235,6 +235,7 @@ class PanelApp(Adw.Application):
         view.set_content(root)
         win.set_content(view)
         win.present()
+        GLib.idle_add(self._fit_overview, win)          # the starting page shows everything at once
         if self.screenshot:
             self._shot_tries = 0
             GLib.timeout_add_seconds(2, self._take_screenshot)
@@ -344,6 +345,21 @@ class PanelApp(Adw.Application):
                 btn.remove_css_class("navactive")
         if name == "logs" and self.log_end_mark is not None:
             self.log_view.scroll_mark_onscreen(self.log_end_mark)   # a terminal opens at its newest line
+
+    def _fit_overview(self, win) -> bool:
+        """Grow the window until the overview has nothing to scroll, capped at the monitor: the page it opens
+        with should cover everything on it, the way the user asked."""
+        v = self.ov_scroll.get_vadjustment()
+        if v.get_upper() <= v.get_page_size() + 1:
+            return False
+        w, h = win.get_size()
+        mon = win.get_display().get_monitor(0)
+        cap = mon.get_geometry().height - 60 if mon else h + 400
+        if h + 40 > cap:
+            return False
+        win.resize(w, h + 40)
+        GLib.idle_add(self._fit_overview, win)
+        return False
 
     def _card(self, *children) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -472,7 +488,8 @@ class PanelApp(Adw.Application):
         for card in (self._profile_card(), self._model_card(), self._config_card(), self._status_card()):
             grid.append(card)
         ov.append(grid)
-        self.stack.add_named(self._scrolled(ov), "overview")
+        self.ov_scroll = self._scrolled(ov)
+        self.stack.add_named(self.ov_scroll, "overview")
         self.stack.add_named(self._scrolled(self._settings_page(
             "Model", "Which pack runs, on which cards, at what context.", ("model",))), "model")
         self.stack.add_named(self._scrolled(self._settings_page(

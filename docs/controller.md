@@ -51,10 +51,10 @@ GPU driver loads, so it costs nothing of the VRAM a browser would. The window ca
 header with the mark, a labelled status chip and the dashboard door, a left navigation (Overview, Model,
 Generation, Server, Advanced, Logs), an overview of profile, model, configuration and status, the same grouped
 settings with labels above inputs, the managed server's log, and the persistent launch strip with the one ember
-action. It attaches to a panel that already runs on this PC, or starts `bin/basalt controller` itself and ends it
-with itself; the server that starts dies with that panel, as above. The window carries the page's own shell and starts its panel through the lifeline: closing the window -- or a crash
-of it -- ends that panel, and the server the panel started ends with it. `--port N` names the address to look for or
-start, `--size=WxH` the window's first size, and `--screenshot=PATH` captures the window for docs and quits.
+action. It attaches to a panel that already runs on this PC -- the one on the port asked for, or the daemon
+panel of this data dir wherever it moved to -- or starts `bin/basalt controller` itself as that daemon.
+`--port N` names the address to look for or start, `--size=WxH` the window's first size, and
+`--screenshot=PATH` captures the window for docs and quits.
 
 Put either in `~/.local/share/applications`, then run `update-desktop-database ~/.local/share/applications`:
 
@@ -74,6 +74,11 @@ A second entry, **BasaltWeb**, opens the browser view instead of the window: `Ex
 --web` with `Terminal=true` and the mark-with-a-globe icon (`serve/web/web-icon-*.png`, which the page's manifest
 carries too, so the installed web app wears it). Attached, it opens the running panel and leaves it alone;
 started, the terminal stays open and its Ctrl+C ends the panel.
+
+What the two ask of the system: the panel runs on Python 3.12 or newer (Ubuntu 24.04 and newer ship it; on an
+older system the panel says so in one line, and the window shows what the panel said), and the window needs
+PyGObject with GTK 4 and libadwaita (`python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1` on Ubuntu). The web page
+needs only a browser.
 
 ## Profiles and config files
 

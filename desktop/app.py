@@ -923,9 +923,16 @@ class PanelApp(Adw.Application):
 
     def _profile_loaded(self, name, cfg):
         self.name_entry.set_text(name)
-        self.saved_json = json.dumps(cfg, sort_keys=True)
         self._apply_config(cfg)
+        self.saved_json = self._canonical_json(cfg)
+        self._update_notes()
         self._say("ok", f"profile {name} loaded")
+
+    def _canonical_json(self, cfg) -> str:
+        """What the form's rebuild of `cfg` says, as one string: a file that keeps a form key somewhere else,
+        or in another order, holds the same settings, and must not read as unsaved changes."""
+        rebuilt, _ = forms.build_config(cfg, self.fields, self._current_values())
+        return json.dumps(rebuilt, sort_keys=True)
 
     def _save_profile(self, _btn):
         name = self.name_entry.get_text().strip()
@@ -1009,11 +1016,12 @@ class PanelApp(Adw.Application):
 
     def _import_done(self, path, r):
         self._apply_config(r["config"])
-        self.saved_json = json.dumps(r["config"], sort_keys=True)
+        self.saved_json = self._canonical_json(r["config"])
         stem = Path(path).name.removesuffix(".json")
         safe = "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in stem)[:64]
         if not self.name_entry.get_text().strip():
             self.name_entry.set_text(safe)
+        self._update_notes()
         self._say("ok", "; ".join(r.get("notes") or ["the config loaded"]))
 
     def _export_config(self, _btn):

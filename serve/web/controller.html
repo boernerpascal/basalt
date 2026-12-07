@@ -103,6 +103,8 @@
 
         <article class="card ov-model">
           <h2>Model</h2>
+          <div class="fld"><label for="model-select">Registered models</label>
+            <select id="model-select"><option value="">— none registered —</option></select></div>
           <div class="ov-name" id="ov-name">no model yet</div>
           <div class="ov-path mono" id="ov-path">&mdash;</div>
           <div class="ov-chips" id="ov-chips"></div>
@@ -130,6 +132,17 @@
     <section class="ctl-page" id="page-model" hidden aria-label="Model settings">
       <header class="page-head"><h1>Model</h1><p>Which pack runs, on which cards, at what context.</p></header>
       <div class="card"><div class="ctl-grid" id="g-model"></div></div>
+      <div class="card">
+        <h2>Registered models</h2>
+        <p class="sub">Store the pack you point at below under a name, with the settings this form now holds.
+          The dropdown on the overview loads a registered model's path and settings.</p>
+        <div class="fld"><label for="reg-name">Register the current settings as</label>
+          <input id="reg-name" type="text" placeholder="a name, e.g. inkling2-mini" autocomplete="off" spellcheck="false"></div>
+        <div class="prof-io">
+          <button type="button" class="ctl-btn ember small" id="reg-model"><svg class="ic" aria-hidden="true"><use href="#i-save"/></svg>Register</button>
+          <button type="button" class="ctl-btn plain small" id="forget-model" disabled>Forget selected</button>
+        </div>
+      </div>
     </section>
 
     <section class="ctl-page" id="page-generation" hidden aria-label="Generation settings">

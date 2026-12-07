@@ -346,6 +346,90 @@ class PanelApp(Adw.Application):
         if name == "logs" and self.log_end_mark is not None:
             self.log_view.scroll_mark_onscreen(self.log_end_mark)   # a terminal opens at its newest line
 
+    def _register_card(self) -> Gtk.Widget:
+        card = self._card(self._label("Registered models", "cardh"),
+                          self._label("Store the pack this form points at under a name, with the settings it now "
+                                      "holds; the dropdown on the overview loads them back.", "sub"))
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.reg_entry = Gtk.Entry(placeholder_text="a name, e.g. inkling2-mini")
+        self.reg_entry.set_hexpand(True)
+        row.append(self.reg_entry)
+        row.append(self._button("Register", self._register_model))
+        card.append(row)
+        self._forget_btn = self._button("Forget selected", self._forget_model)
+        self._forget_btn.set_sensitive(False)
+        self._forget_btn.set_halign(Gtk.Align.START)
+        card.append(self._forget_btn)
+        return card
+
+    def _load_models(self, keep: str | None = None) -> None:
+        try:
+            self.models = self.api.models()["models"]
+        except ApiError:
+            self.models = []
+        GLib.idle_add(self._fill_models, keep)          # the list lands on the main loop, never mid-build
+
+    def _fill_models(self, keep) -> bool:
+        names = [str(m["name"]) for m in self.models]
+        self.model_sel.set_model(Gtk.StringList.new(names))
+        if keep in names:
+            self.model_sel.set_selected(names.index(keep))
+        else:
+            self.model_sel.set_selected(Gtk.INVALID_LIST_POSITION)   # nothing picked until the user picks
+        sel = self.model_sel.get_selected()
+        self._forget_btn.set_sensitive(isinstance(sel, int) and sel < len(names))
+        return False
+
+    def _on_model_selected(self, sel, _param) -> None:
+        i = sel.get_selected()
+        if not getattr(self, "widgets", None) or not (0 <= i < len(getattr(self, "models", []))):
+            return
+        self._forget_btn.set_sensitive(True)
+        self._apply_config(json.loads(json.dumps(self.models[i]["config"])))
+        self._model_timer = GLib.timeout_add(400, self._fetch_model_info)
+
+    def _register_model(self, _btn) -> None:
+        name = self.reg_entry.get_text().strip()
+        cfg, errors = forms.build_config(self.base, self.fields, self._current_values())
+        if not name:
+            return self._say("err", "a registered model needs a name")
+        if errors:
+            return self._say("err", "\n".join(errors))
+        try:
+            self.api.register_model(name, cfg)
+        except ApiError as e:
+            return self._say("err", str(e))
+        self.reg_entry.set_text("")
+        self._load_models(keep=name)
+        self._say("ok", f"registered {name}")
+
+    def _forget_model(self, _btn) -> None:
+        i = self.model_sel.get_selected()
+        if not (0 <= i < len(getattr(self, "models", []))):
+            return
+        name = self.models[i]["name"]
+        dlg = Adw.MessageDialog(heading=f"Forget {name}?",
+                                body="The registered settings go with it; the form keeps what it holds now.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("forget", "Forget")
+        dlg.set_default_response("cancel")
+        root = self._forget_btn.get_root()
+        if root is not None:
+            dlg.set_transient_for(root)
+
+        def answered(d, r):
+            d.destroy()
+            if r != "forget":
+                return
+            try:
+                self.api.forget_model(name)
+            except ApiError as e:
+                return self._say("err", str(e))
+            self._load_models()
+            self._say("ok", f"forgot {name}")
+        dlg.connect("response", answered)
+        dlg.present()
+
     def _fit_overview(self, win) -> bool:
         """Grow the window until the overview has nothing to scroll, capped at the monitor: the page it opens
         with should cover everything on it, the way the user asked."""
@@ -414,6 +498,11 @@ class PanelApp(Adw.Application):
 
     def _model_card(self) -> Gtk.Widget:
         card = self._card(self._label("Model", "cardh"))
+        card.append(self._label("Registered models"))
+        self.model_sel = Gtk.DropDown()
+        self.model_sel.set_hexpand(True)
+        self.model_sel.connect("notify::selected", self._on_model_selected)
+        card.append(self.model_sel)
         self.ov_name = self._label("no model yet", "big")
         self.ov_name.set_wrap(True)
         self.ov_name.set_max_width_chars(34)
@@ -490,8 +579,10 @@ class PanelApp(Adw.Application):
         ov.append(grid)
         self.ov_scroll = self._scrolled(ov)
         self.stack.add_named(self.ov_scroll, "overview")
-        self.stack.add_named(self._scrolled(self._settings_page(
-            "Model", "Which pack runs, on which cards, at what context.", ("model",))), "model")
+        model_page = self._settings_page(
+            "Model", "Which pack runs, on which cards, at what context.", ("model",))
+        model_page.append(self._register_card())
+        self.stack.add_named(self._scrolled(model_page), "model")
         self.stack.add_named(self._scrolled(self._settings_page(
             "Generation", "Sampling and reasoning, for every request this server answers.", ("sample",))), "generation")
         self.stack.add_named(self._scrolled(self._settings_page(
@@ -1029,6 +1120,10 @@ class PanelApp(Adw.Application):
                 self.defaults = self.api.defaults().get("config")
             except ApiError:
                 self.defaults = None
+            try:
+                self._load_models()
+            except ApiError:
+                self.models = []
         except ApiError as e:
             GLib.idle_add(self._say, "err", str(e))
             return

@@ -471,7 +471,8 @@ class HttpGuards(unittest.TestCase):
                        'id="page-advanced"', 'id="page-logs"', 'class="tail ctl-sum"', 'id="portwarn"',
                        'id="start-t"', 'id="state-chip"', 'id="ov-rows"', 'id="ov-activity"',
                        'id="g-model"', 'id="g-sample"', 'id="g-server"', 'id="g-mem"', 'id="g-draft"',
-                       'id="kept"', 'id="io-pop"', 'id="panel-port"', 'id="s-tab-note"', 'href="#i-logs"'):
+                       'id="kept"', 'id="io-pop"', 'id="panel-port"', 'id="s-tab-note"', 'id="model-select"',
+                       'id="reg-name"', 'href="#i-logs"'):
             self.assertIn(needle, body)
         self.assertNotIn(' style="', body)        # the page's CSP allows no inline styles, and none is used
         self.assertNotIn("<style", body)
@@ -518,6 +519,45 @@ class HttpGuards(unittest.TestCase):
         self.assertEqual(code, 200)
         code, _, _ = self.panel.request("DELETE", "/api/profiles?name=p1")
         self.assertEqual(code, 404)
+
+    def test_register_select_and_forget_a_model_over_http(self):
+        cfg = make_cfg(self.model, 8080, alias="inkling2-mini")
+        code, body, _ = self.panel.request("POST", "/api/models", body={"name": "Inkling 2 Mini", "config": cfg})
+        self.assertEqual(code, 200)
+        self.assertEqual([m["name"] for m in body["models"]], ["Inkling 2 Mini"])
+        code, body, _ = self.panel.request("GET", "/api/models")
+        self.assertEqual(body["models"][0]["config"]["models"][0]["alias"], "inkling2-mini")
+        code, _, _ = self.panel.request("POST", "/api/models",
+                                        body={"name": "Inkling 2 Mini", "config": make_cfg(self.model, 8081)})
+        self.assertEqual(code, 200)
+        code, body, _ = self.panel.request("GET", "/api/models")
+        self.assertEqual([m["name"] for m in body["models"]], ["Inkling 2 Mini"])   # the same name replaces
+        code, _, _ = self.panel.request("POST", "/api/models", body={"name": "x", "config": {"version": 1}})
+        self.assertEqual(code, 400)
+        code, _, _ = self.panel.request("POST", "/api/models", body={"name": "  ", "config": cfg})
+        self.assertEqual(code, 400)
+        code, _, _ = self.panel.request("DELETE", "/api/models?name=Inkling%202%20Mini")
+        self.assertEqual(code, 200)
+        code, body, _ = self.panel.request("GET", "/api/models")
+        self.assertEqual(body["models"], [])
+        code, _, _ = self.panel.request("DELETE", "/api/models?name=nope")
+        self.assertEqual(code, 404)
+
+    def test_the_dropdown_is_seeded_from_the_machines_defaults_and_never_overwrites(self):
+        seed = self.dir / "seed"
+        seed.mkdir()
+        write = json.dumps(make_cfg(self.model, 8080, alias="qwen4"))
+        (seed / "defaults.json").write_text(write)
+        c = ctl.Controller("127.0.0.1", free_port(), seed, "/nonexistent/basalt")
+        c.seed_models()
+        self.assertEqual([m["name"] for m in c.load_models()], ["qwen4"])
+        c.register_model("Inkling 2 Mini", make_cfg(self.model, 8081))
+        c.seed_models()                                   # what is registered is never overwritten
+        self.assertEqual([m["name"] for m in c.load_models()], ["qwen4", "Inkling 2 Mini"])
+        (seed / "models.json").unlink()
+        (seed / "defaults.json").unlink()
+        c.seed_models()
+        self.assertEqual(c.load_models(), [])             # no defaults and no registry: nothing to seed
 
     def test_save_refuses_a_config_basalt_will_not_take(self):
         bad = make_cfg(self.model, 8080)

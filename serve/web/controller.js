@@ -349,6 +349,35 @@ function showMsg(kind, title, items) {
 }
 function hideMsg() { $("#msg").hidden = true; }
 
+/* ---- registered models: the dropdown on the overview, the register row on the model page ---- */
+let MODELS = [];
+async function loadModels() {
+  try { MODELS = (await api("GET", "/api/models")).models || []; } catch { MODELS = []; }
+  const sel = $("#model-select");
+  const keep = sel.value;
+  sel.textContent = "";
+  sel.append(new Option("— none registered —", ""));
+  for (const m of MODELS) sel.append(new Option(m.name, m.name));
+  if (MODELS.some((m) => m.name === keep)) sel.value = keep;
+  $("#forget-model").disabled = !sel.value;
+}
+async function registerModel() {
+  const name = $("#reg-name").value.trim();
+  const built = buildConfig();
+  if (built.errors.length) return showMsg("err", "the form has mistakes", built.errors);
+  if (!name) return showMsg("err", "a registered model needs a name", []);
+  try {
+    await api("POST", "/api/models", { name, config: built.cfg });
+    $("#reg-name").value = "";
+    await loadModels();
+    $("#model-select").value = name;
+    $("#forget-model").disabled = false;
+    showMsg("ok", `registered ${name}`, ["the dropdown on the overview now carries it"]);
+  } catch (e) {
+    showMsg("err", "cannot register the model", e.errors || [e.message]);
+  }
+}
+
 /* ---- the API ---- */
 async function api(method, url, body) {
   const opt = { method, headers: {} };
@@ -677,6 +706,27 @@ function init() {
     buildForm();
     applyConfig(defaultsCfg ? JSON.parse(JSON.stringify(defaultsCfg)) : { version: 2, models: [{}] });
     fetchModelInfo();                    // the overview's model card reads the pack the way a typed path does
+    loadModels();
+  $("#model-select").addEventListener("change", () => {
+    const m = MODELS.find((x) => x.name === $("#model-select").value);
+    $("#forget-model").disabled = !m;
+    if (m) {
+      applyConfig(JSON.parse(JSON.stringify(m.config)));
+      fetchModelInfo();                 // the overview's name and chips read the newly selected pack
+    }
+  });
+  $("#reg-model").addEventListener("click", registerModel);
+  $("#forget-model").addEventListener("click", async () => {
+    const name = $("#model-select").value;
+    if (!name || !confirm(`forget ${name}? the registered settings go with it`)) return;
+    try {
+      await api("DELETE", `/api/models?name=${encodeURIComponent(name)}`);
+    } catch (e) {
+      return showMsg("err", "cannot forget the model", e.errors || [e.message]);
+    }
+    await loadModels();
+    showMsg("ok", `forgot ${name}`, []);
+  });
   $("#save").addEventListener("click", saveProfile);
   $("#del").addEventListener("click", deleteProfile);
   $("#import").addEventListener("click", importConfig);

@@ -1,8 +1,9 @@
 # The control panel
 
 A page on this PC only that configures a model pack and starts and stops `basalt serve`, before the server runs and
-while it runs. It is not a monitor: the live figures, the hardware and the logs stay on the server's own page, which
-the panel links to once the server answers.
+while it runs. It is not a monitor: the live figures and the hardware stay on the server's own page, which the panel
+links to once the server answers; what the server says of itself lives in the panel's Logs page and the window's log
+view, which open at the newest line and follow it like a terminal.
 
 ## Start it
 
@@ -119,6 +120,12 @@ killed outright; elsewhere, or where systemd is not there, the server runs as th
 The server's output lives only in memory: a bounded buffer feeds the page and the window's log view, and nothing
 is written to disk. The only file a start writes is the run's config snapshot, kept for post-mortems, as a run
 script's config file is.
+
+**Registered models.** The dropdown on the starting page lists the packs registered in the data directory's
+models.json: a display name and the v2 config it carries. The model page registers whatever the form now holds --
+pack path, alias and settings -- under a name, validated by Basalt's own parser before it is stored; picking a name
+in the dropdown loads its path and settings back into the form. A machine whose defaults.json describes a pack gets
+that pack in the dropdown on the first start, and what is registered is never overwritten; Forget removes an entry.
 
 ## Security
 

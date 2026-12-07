@@ -647,6 +647,7 @@ class Controller:
         to the next free one instead of keeping it closed, and the warning says so; returns it, empty when the
         panel got the port it asked for."""
         sweep_stale_scopes()
+        self.seed_models()
         self.httpd, self.port, self.port_warning = bind_panel(self.host, self.port,
                                                               lambda addr: Server(addr, self.handler))
         self._http_thread = threading.Thread(target=self._serve_loop, daemon=True, name="panel-http")
@@ -762,6 +763,65 @@ class Controller:
             raise FileNotFoundError(str(path))
         path.unlink()
         return path
+
+    # --- registered models: the dropdown on the starting page -------------------------
+
+    def models_path(self) -> Path:
+        return self.data_dir / "models.json"
+
+    def load_models(self) -> list[dict]:
+        """Registered models: a display name and the v2 config each carries, so picking one in the dropdown
+        loads its pack path and settings into the form. A malformed entry is skipped, never fatal."""
+        try:
+            data = read_json_file(self.models_path())
+        except (OSError, ValueError):
+            return []
+        out = []
+        for e in data.get("models", []) if isinstance(data, dict) else []:
+            if isinstance(e, dict) and str(e.get("name") or "").strip() and isinstance(e.get("config"), dict):
+                out.append({"name": str(e["name"]).strip(), "config": e["config"]})
+        return out
+
+    def save_models(self, entries: list[dict]) -> None:
+        write_json_file(self.models_path(), {"models": entries}, overwrite=True)
+
+    def seed_models(self) -> None:
+        """A machine whose defaults.json describes one pack gets that pack in the dropdown, so the starting
+        page is never empty. What is registered is never overwritten."""
+        if self.models_path().exists():
+            return
+        cfg, _ = self.load_defaults()
+        if not isinstance(cfg, dict):
+            return
+        models = cfg.get("models")
+        first = models[0] if isinstance(models, list) and models and isinstance(models[0], dict) else {}
+        self.save_models([{"name": str(first.get("alias") or "default"), "config": cfg}])
+
+    def register_model(self, name: str, cfg) -> list[dict]:
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("a registered model needs a name")
+        errors = validate_config(cfg, self.data_dir / "runs")
+        if errors:
+            raise ValueError("\n".join(errors))
+        entries = self.load_models()
+        for i, e in enumerate(entries):
+            if e["name"] == name:
+                entries[i] = {"name": name, "config": cfg}
+                break
+        else:
+            entries.append({"name": name, "config": cfg})
+        self.save_models(entries)
+        return entries
+
+    def forget_model(self, name: str) -> list[dict]:
+        name = str(name or "").strip()
+        entries = self.load_models()
+        kept = [e for e in entries if e["name"] != name]
+        if len(kept) == len(entries):
+            raise FileNotFoundError(name)
+        self.save_models(kept)
+        return kept
 
     def start(self, cfg, name: str, *, spawn_argv=None) -> None:
         """Validate, then start the managed server on the config. ValueError carries the panel's messages (Basalt's
@@ -882,6 +942,8 @@ def make_handler(ctrl: Controller):
                     return self._json(200, ctrl.state())
                 if path == "/api/profiles":
                     return self._json(200, {"profiles": ctrl.profiles()})
+                if path == "/api/models":
+                    return self._json(200, {"models": ctrl.load_models()})
                 if path == "/api/defaults":
                     cfg, error = ctrl.load_defaults()
                     return self._json(200, {"config": cfg, "error": error or None})
@@ -937,6 +999,11 @@ def make_handler(ctrl: Controller):
                     except ValueError as e:
                         return self._json(400, {"errors": [str(e)]})
                     return self._json(200, {"saved": str(path_saved)})
+                if path == "/api/models":
+                    try:
+                        return self._json(200, {"models": ctrl.register_model(req.get("name"), req.get("config"))})
+                    except ValueError as e:
+                        return self._json(400, {"errors": [str(e)]})
                 if path == "/api/start":
                     cfg = req.get("config")
                     try:
@@ -1017,6 +1084,12 @@ def make_handler(ctrl: Controller):
                     except FileNotFoundError:
                         return self._json(404, {"error": {"message": f"no profile {name!r}"}})
                     return self._json(200, {"deleted": name})
+                if path == "/api/models":
+                    name = _query(query).get("name", [""])[0]
+                    try:
+                        return self._json(200, {"models": ctrl.forget_model(name)})
+                    except FileNotFoundError:
+                        return self._json(404, {"error": {"message": f"no registered model {name!r}"}})
                 return self._json(404, {"error": {"message": "not found"}})
             except ValueError as e:
                 return self._json(400, {"errors": [str(e)]})

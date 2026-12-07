@@ -76,6 +76,15 @@ class Api:
     def delete_profile(self, name: str):
         return self.delete(f"/api/profiles?name={urllib.parse.quote(name)}")
 
+    def models(self):
+        return self.get("/api/models")
+
+    def register_model(self, name: str, config: dict):
+        return self.post("/api/models", {"name": name, "config": config})
+
+    def forget_model(self, name: str):
+        return self.delete(f"/api/models?name={urllib.parse.quote(name)}")
+
     def import_config(self, path: str):
         return self.post("/api/config/import", {"path": path})
 

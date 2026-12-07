@@ -14,6 +14,15 @@ const el = (tag, cls, text) => {
 const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour12: false });
 const giB = (n) => `${(n / 1024 ** 3).toFixed(1)} GiB`;
 
+/* The same object as one string whatever order its keys arrived in: a config that differs from another only
+   in the order its keys came in is the same config, and the notes must not cry wolf over that. */
+function stableJson(x) {
+  if (Array.isArray(x)) return "[" + x.map(stableJson).join(",") + "]";
+  if (x !== null && typeof x === "object")
+    return "{" + Object.keys(x).sort().map((k) => JSON.stringify(k) + ":" + stableJson(x[k])).join(",") + "}";
+  return JSON.stringify(x);
+}
+
 /* One field: the config key (as Basalt writes it), the section it lives in, and its control. The definitions
    themselves come from the panel's /api/fields, so the web page and the native window share one source. */
 let FIELDS = [];
@@ -57,9 +66,9 @@ function buildForm() {
       }
     } else {
       input = el("input");
-      input.type = f.type === "int" ? "number" : "text";
-      if (f.type === "int") input.step = "1";
-      if (f.type === "float") input.step = "any";
+      input.type = "text";                        // a number input turns garbage into "", silently: the form wants the words
+      if (f.type === "int") input.inputMode = "numeric";
+      if (f.type === "float") input.inputMode = "decimal";
       if (f.ph) input.placeholder = f.ph;
       input.spellcheck = false;
       input.autocomplete = "off";
@@ -116,16 +125,21 @@ function buildConfig() {
     let v;
     if (f.type === "int") {
       v = Number(raw);
-      if (!Number.isInteger(v)) errors.push(`${f.label}: expected a whole number, not ${raw}`);
+      if (!Number.isInteger(v)) {
+        errors.push(`${f.label}: expected a whole number, not ${raw}`);
+        continue;
+      }
     } else if (f.type === "float") {
       v = Number(raw);
-      if (!Number.isFinite(v)) errors.push(`${f.label}: expected a number, not ${raw}`);
+      if (!Number.isFinite(v)) {
+        errors.push(`${f.label}: expected a number, not ${raw}`);
+        continue;
+      }
     } else if (f.type === "tri") {
       v = raw === "true";
     } else {
       v = raw;
     }
-    if (v === undefined || errors.length) continue;
     s[f.where][f.key] = v;
   }
   return { cfg, errors };
@@ -308,7 +322,7 @@ function updateSummary() {
 
 function updateNotes() {
   const note = $("#s-note");
-  const cfgJson = JSON.stringify(buildConfig().cfg);
+  const cfgJson = stableJson(buildConfig().cfg);
   const running = state.state === "starting" || state.state === "loading" || state.state === "ready" || state.state === "stopping";
   if (running && runningJson && cfgJson !== runningJson) {
     note.hidden = false;
@@ -436,7 +450,10 @@ async function refreshProfiles(select) {
 async function loadProfile(name) {
   const r = await api("GET", "/api/profile?name=" + encodeURIComponent(name));
   applyConfig(r.config);
-  savedJson = JSON.stringify(r.config);
+  // the note compares the form's canonical rebuild against what was loaded: a file that keeps a form key
+  // somewhere else, or in another order, is the same settings, and must not read as unsaved changes
+  savedJson = stableJson(buildConfig().cfg);
+  updateNotes();
   $("#pname").value = name;
   hideMsg();
   fetchModelInfo();
@@ -454,7 +471,7 @@ async function saveProfile() {
     return showMsg("err", "Basalt refused the config", e.errors || [e.message]);
   }
   base = built.cfg;
-  savedJson = JSON.stringify(built.cfg);
+  savedJson = stableJson(built.cfg);
   await refreshProfiles(name);
   showMsg("ok", "saved", [`profile ${name} saved; Basalt validates it on every start`]);
 }
@@ -485,7 +502,8 @@ async function importConfig() {
   applyConfig(r.config);
   const stem = path.split("/").pop().replace(/\.json$/i, "").replace(/[^A-Za-z0-9._-]/g, "_");
   if (!$("#pname").value.trim()) $("#pname").value = stem.slice(0, 64);
-  savedJson = JSON.stringify(r.config);
+  savedJson = stableJson(buildConfig().cfg);
+  updateNotes();
   fetchModelInfo();
   showMsg("ok", "imported", (r.notes && r.notes.length ? r.notes : ["the config loaded; settings the form does not edit are kept"]));
 }
@@ -635,7 +653,7 @@ function renderState(st) {
   if (st.data_dir) meta.push(`profiles: ${st.data_dir}`);
   if (s === "failed" && st.error) meta.push(st.error);
   $("#meta").textContent = meta.join("   ·   ");
-  runningJson = st.running_config ? JSON.stringify(st.running_config) : null;
+  runningJson = st.running_config ? stableJson(st.running_config) : null;
   renderButtons();
   updateNotes();
 }
@@ -654,6 +672,7 @@ async function poll() {
 
 /* ---- the log ---- */
 const MAXLOG = 400;
+let logBusy = false;                 // one poll at a time: two overlapping ones would append the same lines twice
 function logLine(e) {
   const d = el("div", e.lvl === "info" ? "" : e.lvl);
   d.append(el("i", null, clock(e.t * 1000)), el("u", null, e.src), el("span", null, e.msg));
@@ -662,21 +681,27 @@ function logLine(e) {
 }
 
 async function pollLogs() {
-  let r;
+  if (logBusy) return;
+  logBusy = true;
   try {
-    r = await api("GET", `/api/logs?after=${logCursor}&limit=300`);
-  } catch { return; }
-  if (!r.lines || !r.lines.length) { logCursor = r.last || logCursor; return; }
-  const log = $("#log");
-  log.querySelector(".empty")?.remove();
-  const follow = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
-  log.append(...r.lines.map(logLine));
-  while (log.childElementCount > MAXLOG) log.firstChild.remove();
-  logCursor = r.last;
-  if (follow) log.scrollTop = log.scrollHeight;
-  RECENT.push(...r.lines);
-  while (RECENT.length > 20) RECENT.shift();
-  renderActivity();
+    let r;
+    try {
+      r = await api("GET", `/api/logs?after=${logCursor}&limit=300`);
+    } catch { return; }
+    if (!r.lines || !r.lines.length) { logCursor = r.last || logCursor; return; }
+    const log = $("#log");
+    log.querySelector(".empty")?.remove();
+    const follow = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
+    log.append(...r.lines.map(logLine));
+    while (log.childElementCount > MAXLOG) log.firstChild.remove();
+    logCursor = r.last;
+    if (follow) log.scrollTop = log.scrollHeight;
+    RECENT.push(...r.lines);
+    while (RECENT.length > 20) RECENT.shift();
+    renderActivity();
+  } finally {
+    logBusy = false;
+  }
 }
 
 function renderActivity() {

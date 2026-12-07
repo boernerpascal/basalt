@@ -1,0 +1,182 @@
+"use strict";
+/* The control page's logic without a browser: controller.js runs in a vm over a minimal DOM, and the form
+   rules that need no layout are checked -- one bad field must not drop the ones after it, the notes must not
+   cry wolf over a config that differs only in key order or section placement, and two overlapping log polls
+   must not append the same lines twice. */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const SRC = fs.readFileSync(path.join(__dirname, "..", "web", "controller.js"), "utf8");
+
+/* ---- a DOM small enough for the form, not enough to argue with ---- */
+function makeDom() {
+  const ids = new Map();
+  const bySelector = new Map();
+  function fakeEl(tag) {
+    const e = {
+      tagName: tag, children: [], options: [], dataset: {}, style: {}, parent: null,
+      textContent: "", title: "", hidden: false, value: "", type: "", className: "", inputMode: "",
+      placeholder: "", htmlFor: "", disabled: false, step: "",
+      scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+      append(...cs) {
+        for (const c of cs) {
+          c.parent = e;
+          e.children.push(c);
+          if (c.tagName === "option" && e.tagName === "select") e.options.push(c);
+        }
+      },
+      remove() {
+        const p = e.parent;
+        if (!p) return;
+        const i = p.children.indexOf(e);
+        if (i >= 0) p.children.splice(i, 1);
+        const j = p.options.indexOf(e);
+        if (j >= 0) p.options.splice(j, 1);
+        e.parent = null;
+      },
+      querySelector() { return null; },
+      setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+      addEventListener() {},
+      get childElementCount() { return e.children.length; },
+      get firstChild() { return e.children[0] || null; },
+    };
+    let id = "";
+    Object.defineProperty(e, "id", {
+      get: () => id,
+      set: (v) => { id = String(v); ids.set(id, e); },
+    });
+    return e;
+  }
+  const document = {
+    createElement: (t) => fakeEl(t),
+    createElementNS: (ns, t) => fakeEl(t),
+    getElementById: (id) => ids.get(id) || null,
+    querySelector: (s) => {
+      if (!bySelector.has(s)) bySelector.set(s, fakeEl("div"));
+      return bySelector.get(s);
+    },
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+  return { document, ids };
+}
+
+function makeCtx(fetchStub) {
+  const { document } = makeDom();
+  const sandbox = {
+    document, fetch: fetchStub, setTimeout, clearTimeout, setInterval: () => 0, console,
+    Option: class { constructor(text, value) { this.textContent = text; this.value = value; this.dataset = {}; } },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(SRC + `
+    globalThis.__t = {
+      setFields: (f) => { FIELDS = f; },
+      setBase: (c) => { base = c; },
+      getSaved: () => savedJson,
+      setState: (s) => { state = s; },
+      buildConfig, stableJson, applyConfig, loadProfile, updateNotes, pollLogs,
+    };`, sandbox, { filename: "controller.js" });
+  return sandbox;
+}
+
+const FIELDS = [
+  { key: "model", where: "entry", type: "text", group: "model", label: "Model file" },
+  { key: "gpu", where: "entry", type: "text", group: "model", label: "GPU" },
+  { key: "gpu-mode", where: "entry", type: "select", group: "model", label: "GPU mode",
+    options: [["", "default"], ["peer", "peer"]] },
+  { key: "max-context", where: "engine", type: "int", group: "model", label: "Max context" },
+  { key: "kv", where: "engine", type: "select", group: "model", label: "KV",
+    options: [["", "default"], ["int8", "int8"]] },
+  { key: "vision", where: "entry", type: "text", group: "model", label: "Vision" },
+  { key: "host", where: "server", type: "text", group: "server", label: "Host" },
+  { key: "port", where: "server", type: "int", group: "server", label: "Port" },
+  { key: "spec", where: "engine", type: "int", group: "draft", label: "Spec" },
+];
+
+/* one bad field must not drop the ones after it */
+{
+  const ctx = makeCtx(async () => { throw new Error("unused"); });
+  const t = ctx.__t;
+  t.setFields(FIELDS);
+  // buildForm is not run here: the inputs are what the form reads, so stand them up directly
+  const dom = ctx.document;
+  for (const f of FIELDS) {
+    const input = dom.createElement(f.type === "select" ? "select" : "input");
+    input.id = "f-" + f.key;
+    const hint = dom.createElement("div");
+    hint.id = "h-" + f.key;
+    if (f.type === "select") for (const [v, txt] of f.options) {
+      const o = dom.createElement("option");
+      o.value = v; o.textContent = txt;
+      input.append(o);
+    }
+  }
+  dom.getElementById("f-max-context").value = "lots";
+  dom.getElementById("f-spec").value = "8";
+  dom.getElementById("f-kv").value = "int8";
+  dom.getElementById("f-model").value = "/m.basalt";
+  const { cfg, errors } = t.buildConfig();
+  assert.equal(errors.length, 1, "only the bad field errors");
+  assert.match(errors[0], /whole number/);
+  assert.equal(cfg.engine.spec, 8, "the field after the bad one survives");
+  assert.equal(cfg.engine.kv, "int8");
+  assert.equal(cfg.models[0].model, "/m.basalt");
+}
+
+/* stableJson: key order is not meaning */
+{
+  const ctx = makeCtx(async () => { throw new Error("unused"); });
+  assert.equal(ctx.__t.stableJson({ b: 1, a: { y: 2, x: 3 } }),
+               ctx.__t.stableJson({ a: { x: 3, y: 2 }, b: 1 }));
+  assert.equal(ctx.__t.stableJson([1, { b: 2, a: 3 }]), ctx.__t.stableJson([1, { a: 3, b: 2 }]));
+}
+
+/* a loaded profile that keeps a form key outside its canonical section reads as saved, not unsaved */
+(async () => {
+  const raw = { version: 2,
+                models: [{ model: "/m.basalt", kv: "int8" }],      // kv where the file put it, not where the form keeps it
+                engine: { spec: 8 },
+                server: { port: 8080, host: "127.0.0.1" } };
+  const ctx = makeCtx(async (url) => {
+    if (url.startsWith("/api/profile?")) return { ok: true, json: async () => ({ config: raw }) };
+    throw new Error("unexpected " + url);
+  });
+  const t = ctx.__t;
+  t.setFields(FIELDS);
+  for (const f of FIELDS) {
+    const input = ctx.document.createElement(f.type === "select" ? "select" : "input");
+    input.id = "f-" + f.key;
+    const hint = ctx.document.createElement("div");
+    hint.id = "h-" + f.key;
+    if (f.type === "select") for (const [v, txt] of f.options) {
+      const o = ctx.document.createElement("option");
+      o.value = v; o.textContent = txt;
+      input.append(o);
+    }
+  }
+  await t.loadProfile("p");
+  const note = ctx.document.querySelector("#s-note");
+  assert.equal(note.hidden, true, "a loaded profile must not read as unsaved changes");
+  const built = t.buildConfig();
+  assert.equal(built.errors.length, 0);
+  assert.equal(built.cfg.engine.kv, "int8", "the form keeps the file's kv at its canonical place");
+  assert.equal(t.getSaved(), t.stableJson(t.buildConfig().cfg));
+})().then(() => {
+  /* two overlapping log polls append each line once */
+  let calls = 0;
+  const ctx = makeCtx(async (url) => {
+    if (url.startsWith("/api/logs")) {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, 30));
+      return { ok: true, json: async () => ({ lines: [{ t: 1, src: "server", msg: "a", lvl: "info" }], last: 1 }) };
+    }
+    throw new Error("unexpected " + url);
+  });
+  return Promise.all([ctx.__t.pollLogs(), ctx.__t.pollLogs()]).then(() => {
+    assert.equal(calls, 1, "the second poll waits, it does not re-fetch the same lines");
+    assert.equal(ctx.document.querySelector("#log").childElementCount, 1);
+    console.log("controller page logic ok");
+  });
+}).catch((e) => { console.error(e); process.exit(1); });

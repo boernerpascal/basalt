@@ -33,11 +33,18 @@ def probe(url: str):
         return None
 
 
-def start_panel(port: int):
-    """Start bin/basalt controller and wait for it to say where it listens: (process, port)."""
+def start_panel(port: int, engine_bin: str | None = None):
+    """Start bin/basalt controller and wait for it to say where it listens: (process, port). The panel is this
+    window's daemon: it outlives the window, keeps the server it started, and ends by itself once that server
+    is stopped and nothing asks for its state for a while; nothing here ties its death to this process."""
     engine = ROOT / "bin" / ("basalt.exe" if os.name == "nt" else "basalt")
-    proc = subprocess.Popen([str(engine), "controller", "--port", str(port)],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(ROOT))
+    argv = [str(engine), "controller", "--port", str(port), "--daemon"]
+    if engine_bin:
+        argv += ["--engine-bin", engine_bin]
+    # not the lifeline: the lifeline's death signal would end the panel with this launcher, and the panel must
+    # stay on; its own session keeps a closed terminal away from it, and say() tolerates the pipe going quiet
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            cwd=str(ROOT), start_new_session=True)
     end = time.time() + 15
     while time.time() < end:
         line = proc.stdout.readline()
@@ -65,6 +72,7 @@ def main():
     web = False
     size = (1020, 820)
     port = 8080
+    engine_bin = None
     i = 0
     while i < len(args):
         a = args[i]
@@ -73,6 +81,10 @@ def main():
             args.pop(i)
         elif a == "--web":
             web = True
+            args.pop(i)
+        elif a == "--engine-bin":
+            engine_bin = args[i + 1]
+            args.pop(i)
             args.pop(i)
         elif a.startswith("--size="):
             w, _, h = a.split("=", 1)[1].partition("x")
@@ -93,29 +105,23 @@ def main():
     if st is not None:
         chosen, url = port, f"http://127.0.0.1:{port}"          # a panel already runs: attach to it
     else:
-        proc, chosen = start_panel(port)
+        proc, chosen = start_panel(port, engine_bin)
         url = f"http://127.0.0.1:{chosen}"
     try:
         if web:
             import webbrowser
             webbrowser.open(url)
-            if proc is not None:
-                try:
-                    return proc.wait()          # the terminal stays: its Ctrl+C ends the panel, as documented
-                except KeyboardInterrupt:
-                    pass
-            return 0
+            print(f"[controller] the panel keeps running on {url}; open it again any time, and stop the server "
+                  "only from its Start/Stop buttons", flush=True)
+            return 0                       # the panel is a daemon now: leaving here must not end it, nor its server
         from .api import Api
         from .app import PanelApp
         app = PanelApp(Api(url), chosen, screenshot, size=size)
         return app.run(args)
     finally:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()                                    # the panel's contract: what it starts dies with it
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        # the panel a window started stays on as its daemon: closing the window leaves the server running,
+        # and the next window attaches to that panel (the contract the docs state); nothing here ends it
+        pass
 
 if __name__ == "__main__":
     raise SystemExit(main())

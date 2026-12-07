@@ -149,6 +149,7 @@ class PanelApp(Adw.Application):
         win.set_default_size(*self.size)
         win.set_title("Basalt Controller")
         win.connect("destroy", lambda *_: self.quit())
+        win.connect("close-request", self._on_close_request)
         head = Adw.HeaderBar()
         head.set_title_widget(self._brand())
         self.state_lab = Gtk.Label(label="Stopped")
@@ -239,6 +240,23 @@ class PanelApp(Adw.Application):
             GLib.timeout_add_seconds(2, self._take_screenshot)
         GLib.timeout_add(POLL_MS, self._poll_tick)
         self._bootstrap()
+
+    def _on_close_request(self, win) -> bool:
+        """Closing the window while the server runs says so first: the model stays in the background, and the
+        Stop button -- or a later window -- is the way to end it. True keeps the window until answered."""
+        st = self.last_state or {}
+        if st.get("state") not in ("starting", "loading", "ready", "stopping"):
+            return False
+        dlg = Adw.MessageDialog(transient_for=win, heading="Basalt keeps running",
+                                body=f"Closing this window does not stop the server: it stays in the background "
+                                     f"on port {st.get('port') or self.panel_port}. Open the controller again any "
+                                     f"time to stop it with the Stop button.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("close", "Close anyway")
+        dlg.set_default_response("cancel")
+        dlg.connect("response", lambda d, r, w=win: (d.destroy(), w.close() if r == "close" else None))
+        dlg.present()
+        return True
 
     def _take_screenshot(self):
         """Capture the window to PNG (diagnostic mode) and quit: a widget may lack an allocation for a moment,

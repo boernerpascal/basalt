@@ -54,6 +54,7 @@ from model_file import ModelFile  # noqa: E402
 DEFAULT_PORT = 8080                  # the panel's own port; the server the panel starts takes its port from the config
 STOP_GRACE_S = 60.0                  # a graceful stop of the managed server; past it the process is ended
 HEALTH_EVERY_S = 1.0                 # how often the panel asks the managed server's /health
+IDLE_S = float(os.environ.get("BASALT_CTL_IDLE_S", "120"))   # a daemon panel this quiet, with no server, ends
 BODY_MAX = 64 << 10                  # the largest request body the panel reads (Basalt's control routes use the same)
 IMPORT_MAX = 1 << 20                 # the largest config file an import or a profile read accepts
 WINDOWS = os.name == "nt"
@@ -146,7 +147,16 @@ FIELD_DEFS: list[dict] = [
 
 
 def say(text: str) -> None:
-    print(f"[controller] {text}", flush=True)
+    try:
+        print(f"[controller] {text}", flush=True)
+    except (OSError, ValueError):
+        # a GUI window that started this panel closed its read end of stdout and lived on: the panel is its
+        # daemon now, nobody reads stdout, and a broken pipe must not end it
+        try:
+            sys.stdout.close()
+        except Exception:                                   # noqa: BLE001 - nothing useful left to do
+            pass
+        sys.stdout = open(os.devnull, "w")
 
 
 def data_dir_of(arg: str | None) -> Path:
@@ -570,17 +580,32 @@ def scope_prefix() -> list[str]:
     return ["systemd-run", "--user", "--scope", "--quiet", f"--unit=basalt-managed-{os.getpid()}"]
 
 
+def stale_scope_units(units: str, mine: int) -> list[str]:
+    """The basalt-managed scopes to stop: those a controller process that is already gone left behind. A scope
+    whose owner still lives is that panel's running server and is never touched."""
+    out = []
+    if sys.platform != "linux":
+        return out
+    for line in units.splitlines():
+        parts = line.split()
+        unit = parts[0] if parts else ""
+        stem = unit.removesuffix(".scope")
+        if not stem.startswith("basalt-managed-"):
+            continue
+        owner = stem[len("basalt-managed-"):]
+        if owner.isdigit() and int(owner) != mine and not os.path.exists(f"/proc/{owner}"):
+            out.append(unit)
+    return out
+
+
 def sweep_stale_scopes() -> None:
     """A scope dies with the controller that started it (its systemd-run child); a controller killed outright
-    can leave one behind, so stop any basalt-managed scope this process did not start. Best effort."""
-    mine = f"basalt-managed-{os.getpid()}.scope"
+    can leave one behind, so stop the scopes of controllers that are already gone. Best effort."""
     try:
         out = subprocess.run(["systemctl", "--user", "list-units", "--all", "--plain", "--no-legend",
                               "basalt-managed-*.scope"], capture_output=True, text=True, timeout=5)
-        for line in out.stdout.splitlines():
-            unit = line.split()[0] if line.split() else ""
-            if unit.endswith(".scope") and unit != mine:
-                subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, timeout=10)
+        for unit in stale_scope_units(out.stdout, os.getpid()):
+            subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         pass
 
@@ -598,10 +623,12 @@ def serve_argv(engine_bin: str, run_path: Path, spawn_argv: list[str] | None) ->
 class Controller:
     """What the page talks to: the profiles under the data dir, the managed server and its log."""
 
-    def __init__(self, host: str, port: int, data_dir: Path, engine_bin: str):
+    def __init__(self, host: str, port: int, data_dir: Path, engine_bin: str, daemon: bool = False):
         self.host, self.port = host, port
         self.data_dir = data_dir
         self.engine_bin = engine_bin
+        self.daemon = daemon
+        self._last_poll = time.time()
         (data_dir / "profiles").mkdir(parents=True, exist_ok=True)
         (data_dir / "runs").mkdir(parents=True, exist_ok=True)
         self.logs = LogBuffer()
@@ -624,7 +651,19 @@ class Controller:
                                                               lambda addr: Server(addr, self.handler))
         self._http_thread = threading.Thread(target=self._serve_loop, daemon=True, name="panel-http")
         self._http_thread.start()
+        if self.daemon:
+            threading.Thread(target=self._idle_watch, daemon=True, name="panel-idle").start()
         return self.port_warning
+
+    def _idle(self) -> bool:
+        """A daemon panel ends when it has no server to manage and nothing has asked for the state for a while."""
+        return self.managed.state == "stopped" and time.time() - self._last_poll > IDLE_S
+
+    def _idle_watch(self):
+        while not self._stop.wait(5.0):
+            if self._idle():
+                self.shutdown()
+                return
 
     def _serve_loop(self) -> None:
         while not self._stop.is_set():
@@ -839,6 +878,7 @@ def make_handler(ctrl: Controller):
                     return self._static(path[len("/fonts/"):], {".woff2": "font/woff2"}, cache="max-age=86400",
                                         base=ROOT / "serve" / "web" / "fonts")
                 if path == "/api/state":
+                    ctrl._last_poll = time.time()
                     return self._json(200, ctrl.state())
                 if path == "/api/profiles":
                     return self._json(200, {"profiles": ctrl.profiles()})
@@ -1028,6 +1068,9 @@ def build_parser_ap() -> argparse.ArgumentParser:
     ap.add_argument("--engine-bin", metavar="BIN",
                     help="the Basalt executable to start (default: bin/basalt beside serve/)")
     ap.add_argument("--open", action="store_true", help="open the panel in the browser once it listens")
+    ap.add_argument("--daemon", action="store_true",
+                    help="stay on as a background panel a GUI window started: it ends by itself once its server "
+                         "is stopped and nothing has asked for the state for a while")
     return ap
 
 
@@ -1040,7 +1083,7 @@ def main(argv=None) -> int:
         return 2
     data_dir = data_dir_of(a.data_dir)
     engine_bin = engine_bin_of(a.engine_bin)
-    ctrl = Controller(a.host, a.port, data_dir, engine_bin)
+    ctrl = Controller(a.host, a.port, data_dir, engine_bin, daemon=a.daemon)
     try:
         warning = ctrl.serve()
     except OSError as e:

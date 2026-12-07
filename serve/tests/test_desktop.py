@@ -169,29 +169,28 @@ class WebLauncher(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIsNone(ctl.poll())                      # the running panel was not touched
 
-    def test_a_panel_web_started_dies_with_its_launcher(self):
+    def test_a_panel_web_started_stays_after_its_launcher_and_ends_when_idle(self):
         port = free_port()
+        env = dict(os.environ, BROWSER="/bin/true", BASALT_CTL_IDLE_S="2")
         proc = subprocess.Popen([sys.executable, "-m", "desktop", "--web", "--port", str(port)],
-                                cwd=str(self.root), env=dict(os.environ, BROWSER="/bin/true"),
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                cwd=str(self.root), env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc.wait(timeout=30)                       # the launcher leaves at once: the panel is a daemon now
+        end = time.time() + 20
+        while time.time() < end and not self._up(port):
+            time.sleep(0.3)
+        self.assertTrue(self._up(port), "the daemon panel never came up")
+        end = time.time() + 20                      # no server and no state requests: the daemon ends itself
+        while time.time() < end and self._up(port):
+            time.sleep(0.5)
+        self.assertFalse(self._up(port), "the idle daemon panel never ended itself")
 
-        def cleanup():
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=15)
-        self.addCleanup(cleanup)
-        self.assertTrue(self.wait_up(port), "the panel the launcher started never came up")
-        proc.terminate()
-        proc.wait(timeout=15)
-        end = time.time() + 15
-        while time.time() < end:
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=1)
-                time.sleep(0.3)
-            except OSError:
-                break                                      # the panel died with its launcher
-        else:
-            self.fail("the panel outlived its launcher")
+    @staticmethod
+    def _up(port):
+        try:                                        # the page, not /api/state: a state request would reset the
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2)   # idle clock this very test reads
+            return True
+        except OSError:
+            return False
 
 
 if __name__ == "__main__":

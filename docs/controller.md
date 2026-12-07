@@ -51,7 +51,8 @@ header with the mark, a labelled status chip and the dashboard door, a left navi
 Generation, Server, Advanced, Logs), an overview of profile, model, configuration and status, the same grouped
 settings with labels above inputs, the managed server's log, and the persistent launch strip with the one ember
 action. It attaches to a panel that already runs on this PC, or starts `bin/basalt controller` itself and ends it
-with itself; the server that starts dies with that panel, as above. `--port N` names the address to look for or
+with itself; the server that starts dies with that panel, as above. The window carries the page's own shell and starts its panel through the lifeline: closing the window -- or a crash
+of it -- ends that panel, and the server the panel started ends with it. `--port N` names the address to look for or
 start, `--size=WxH` the window's first size, and `--screenshot=PATH` captures the window for docs and quits.
 
 Put either in `~/.local/share/applications`, then run `update-desktop-database ~/.local/share/applications`:
@@ -102,10 +103,13 @@ the exit status and the last lines. The dashboard link and the API endpoint appe
 Stop ends the server the panel started, through the server's own stop path, and ends it outright if it lingers. A
 process that merely holds the server's port is never touched, and a port already taken is refused before the start.
 
-**The managed server stops with the panel.** Closing the panel (Ctrl+C, a window close, or a crash) ends the server
-too: on Linux the kernel ties the child's death to the parent, on Windows a job object ends it. To keep a server
-running after the panel closes, start it with `bin/basalt serve` yourself. The panel's log of the server is bounded
-to the last 2000 lines.
+**The window closes; the model stays.** Closing the GUI window does not stop the server: the window says so before
+it closes, the panel it started stays on as its background daemon, and the server stays in its scope. Only the
+Start and Stop buttons start and stop the server; opening the controller again attaches to that panel, sees the
+running server and reaches it with the Stop button. A daemon panel with no server and no request for the state for
+a couple of minutes ends quietly by itself; an explicit signal to the panel itself (Ctrl+C in a terminal that runs
+it) still stops the server through the server's own stop path. What the panel keeps of the server's output is
+bounded: the last 2000 lines, in memory.
 
 **Sturdy, and no log file.** On Linux the managed server runs in its own systemd user scope
 (`systemd-run --user --scope`), so systemd-oomd kills the server under memory pressure instead of whatever desktop

@@ -583,6 +583,13 @@ function renderState(st) {
   const live = st.endpoint && ["loading", "ready"].includes(s);
   $("#dash").hidden = !live;
   if (live) $("#dash").href = st.endpoint;
+  const tabNote = $("#s-tab-note");
+  if (["starting", "loading", "ready", "stopping"].includes(s)) {
+    tabNote.hidden = false;
+    tabNote.textContent = "closing this tab does not stop the server: it stays in the background; stop it with the Stop button";
+  } else {
+    tabNote.hidden = true;
+  }
   const pp = $("#panel-port");
   if (st.controller_port && document.activeElement !== pp) pp.value = String(st.controller_port);
   const pw = $("#portwarn");

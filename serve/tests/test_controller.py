@@ -297,6 +297,24 @@ class Lifecycle(unittest.TestCase):
     def test_sweeping_stale_scopes_is_safe_when_there_are_none(self):
         ctl.sweep_stale_scopes()                    # no basalt-managed units in the tests: it must not raise
 
+    def test_the_sweep_only_touches_scopes_of_controllers_that_are_gone(self):
+        dead = subprocess.Popen([sys.executable, "-c", "pass"]).wait()
+        units = (f"basalt-managed-{os.getpid()}.scope loaded active running\n"
+                 f"basalt-managed-{dead}.scope inactive dead\n"
+                 "basalt-qwen4.scope loaded active running\n"
+                 "some-other.service inactive dead\n")
+        self.assertEqual(ctl.stale_scope_units(units, os.getpid()),
+                         [f"basalt-managed-{dead}.scope"] if sys.platform == "linux" else [])
+
+    def test_a_daemon_panel_ends_only_when_idle_and_serverless(self):
+        c = ctl.Controller("127.0.0.1", free_port(), self.dir / "d", "/nonexistent/basalt", daemon=True)
+        c._last_poll = time.time()
+        self.assertFalse(c._idle())                # stopped, but just asked for its state
+        c._last_poll = time.time() - (ctl.IDLE_S + 1)
+        self.assertTrue(c._idle())                 # stopped and quiet: a daemon panel ends here
+        c.managed.state = "ready"
+        self.assertFalse(c._idle())                # a server runs: never idle-end
+
     def test_start_reaches_ready_with_progress(self):
         port = self.start(load=2.5)
         self.wait_state({"loading"})
@@ -453,7 +471,7 @@ class HttpGuards(unittest.TestCase):
                        'id="page-advanced"', 'id="page-logs"', 'class="tail ctl-sum"', 'id="portwarn"',
                        'id="start-t"', 'id="state-chip"', 'id="ov-rows"', 'id="ov-activity"',
                        'id="g-model"', 'id="g-sample"', 'id="g-server"', 'id="g-mem"', 'id="g-draft"',
-                       'id="kept"', 'id="io-pop"', 'id="panel-port"', 'href="#i-logs"'):
+                       'id="kept"', 'id="io-pop"', 'id="panel-port"', 'id="s-tab-note"', 'href="#i-logs"'):
             self.assertIn(needle, body)
         self.assertNotIn(' style="', body)        # the page's CSP allows no inline styles, and none is used
         self.assertNotIn("<style", body)

@@ -107,7 +107,7 @@ entry { background: #0E1114; border: 1px solid #262E36; border-radius: 10px; pad
 class PanelApp(Adw.Application):
     """The window: a form over one config object, the panel's lifecycle behind it, and its log under it."""
 
-    def __init__(self, api: Api, panel_port: int, screenshot: str | None = None, size=(1020, 820)):
+    def __init__(self, api: Api, panel_port: int, screenshot: str | None = None, size=(880, 640)):
         super().__init__(application_id="org.basalt.controller")
         self.api = api
         self.panel_port = panel_port
@@ -138,6 +138,25 @@ class PanelApp(Adw.Application):
         self._model_timer = None
         self.log_end_mark = None
 
+    def _first_size(self) -> tuple[int, int]:
+        """The first size: the requested size, clamped to the monitor so the window
+        never opens larger than the screen. Plain bounds -- the window is freely
+        resizable after startup (no hard minimum)."""
+        w, h = self.size
+        try:
+            display = Gdk.Display.get_default()
+            if display is not None:
+                mons = display.get_monitors()
+                if mons.get_n_items():
+                    geom = mons.get_item(0).get_geometry()
+                    w = min(w, geom.width - 60)
+                    h = min(h, geom.height - 60)
+                    if w < 360 or h < 240:      # keep the window usable on a tiny screen
+                        w, h = max(300, geom.width - 40), max(200, geom.height - 40)
+        except Exception:
+            pass
+        return w, h
+
     # --- the shell -----------------------------------------------------------------
     def do_activate(self):
         if self.window is not None:
@@ -149,7 +168,9 @@ class PanelApp(Adw.Application):
         Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
                                                   Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.window = win = Adw.ApplicationWindow(application=self)
-        win.set_default_size(*self.size)
+        win.set_default_size(*self._first_size())
+        # The window is freely resizable from startup: no size request is ever set,
+        # so the user can make it smaller (or larger) than this first size.
         win.set_title("Basalt Controller")
         win.connect("destroy", lambda *_: self.quit())
         win.connect("close-request", self._on_close_request)
@@ -238,7 +259,6 @@ class PanelApp(Adw.Application):
         view.set_content(root)
         win.set_content(view)
         win.present()
-        GLib.idle_add(self._fit_overview, win)          # the starting page shows everything at once
         if self.screenshot:
             self._shot_tries = 0
             GLib.timeout_add_seconds(2, self._take_screenshot)
@@ -438,21 +458,6 @@ class PanelApp(Adw.Application):
             self._say("ok", f"forgot {name}")
         dlg.connect("response", answered)
         dlg.present()
-
-    def _fit_overview(self, win) -> bool:
-        """Grow the window until the overview has nothing to scroll, capped at the monitor: the page it opens
-        with should cover everything on it, the way the user asked."""
-        v = self.ov_scroll.get_vadjustment()
-        if v.get_upper() <= v.get_page_size() + 1:
-            return False
-        w, h = win.get_size()
-        mon = win.get_display().get_monitor(0)
-        cap = mon.get_geometry().height - 60 if mon else h + 400
-        if h + 40 > cap:
-            return False
-        win.resize(w, h + 40)
-        GLib.idle_add(self._fit_overview, win)
-        return False
 
     def _card(self, *children) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -739,14 +744,14 @@ class PanelApp(Adw.Application):
     def _set_widget_value(self, f: dict, value: str):
         ctl = self.widgets[f["key"]]
         if f["type"] in ("select", "tri"):
-            for idx in ctl._basalt_extra_idx:
+            for idx in ctl._basalt_extra_idx:        # drop the extra option a previous load appended
                 ctl.remove(idx)
             ctl._basalt_extra_idx = []
-            values = list(ctl._basalt_values)
-            if value and value not in values:          # a value the list does not offer stays offered
+            values, extra = forms.combo_extras(f["options"], value)
+            if extra:                                # a value the list does not offer stays offered
                 ctl.append_text(f"{value} (kept from the file)")
-                ctl._basalt_extra_idx = [ctl.get_length() - 1]
-                values.append(value)
+                ctl._basalt_extra_idx = [len(values) - 1]
+            ctl._basalt_values = values                # the authoritative value per option, extras included
             ctl.set_active(values.index(value) if value in values else 0)
         else:
             ctl.set_text(value)

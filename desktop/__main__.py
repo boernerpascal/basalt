@@ -122,7 +122,8 @@ def main():
     ap.add_argument("--port", type=int, default=8080, metavar="N",
                     help="the address to look for or start (default 8080)")
     ap.add_argument("--web", action="store_true", help="open the panel in the browser instead of a window")
-    ap.add_argument("--size", default="1020x820", metavar="WxH", help="the window's first size")
+    ap.add_argument("--size", default="880x640", metavar="WxH",
+                    help="the window's first size (the window is freely resizable after startup)")
     ap.add_argument("--screenshot", metavar="PATH", help="capture the window to PATH and quit (diagnostic)")
     ap.add_argument("--engine-bin", metavar="BIN", help="the Basalt executable the panel starts")
     a, extra = ap.parse_known_args()
@@ -130,7 +131,7 @@ def main():
     try:
         size = (int(w), int(h))
     except ValueError:
-        raise SystemExit(f"--size is WxH, like 1020x820, not {a.size!r}") from None
+        raise SystemExit(f"--size is WxH, like 880x640, not {a.size!r}") from None
 
     st = probe(f"http://127.0.0.1:{a.port}/api/state")
     if st is not None:

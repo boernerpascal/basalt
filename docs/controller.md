@@ -55,7 +55,9 @@ Generation, Server, Advanced, Logs), an overview of profile, model, configuratio
 settings with labels above inputs, the managed server's log, and the persistent launch strip with the one ember
 action. It attaches to a panel that already runs on this PC -- the one on the port asked for, or the daemon
 panel of this data dir wherever it moved to -- or starts `bin/basalt controller` itself as that daemon.
-`--port N` names the address to look for or start, `--size=WxH` the window's first size, and
+`--port N` names the address to look for or start, `--size=WxH` the window's first size
+(default 880x640, clamped to the monitor, never persisted beyond the startup size -- the window is freely
+resizable after startup, down below the first size if you want it smaller), and
 `--screenshot=PATH` captures the window for docs and quits.
 
 Put either in `~/.local/share/applications`, then run `update-desktop-database ~/.local/share/applications`:

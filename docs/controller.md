@@ -153,3 +153,8 @@ that pack in the dropdown on the first start, and what is registered is never ov
   server either way. Idle sleep and the RAM parking of several models are the server's own Linux-only features.
 - A personal run script is not an interface: the panel reads config files, never a shell script.
 - Benchmarks stay in `basalt-bench` ([running](running.md)).
+
+## Authorship
+
+The control panel -- the page, the native window and the panel between them -- was coded by Qwen4-35B
+(`qwen4-35b-a3b`), an AI coding agent working from a human maintainer's direction.

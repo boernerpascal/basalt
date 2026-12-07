@@ -108,7 +108,7 @@ class PanelApp(Adw.Application):
     """The window: a form over one config object, the panel's lifecycle behind it, and its log under it."""
 
     def __init__(self, api: Api, panel_port: int, screenshot: str | None = None, size=(1020, 820)):
-        super().__init__(application_id="com.boerner.basalt-controller")
+        super().__init__(application_id="org.basalt.controller")
         self.api = api
         self.panel_port = panel_port
         self.screenshot = screenshot

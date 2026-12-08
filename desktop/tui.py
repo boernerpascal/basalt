@@ -44,11 +44,11 @@ PAGE_GROUPS = {"model": ("model",), "generation": ("sample",), "server": ("serve
                "advanced": ("mem", "draft")}
 PAGE_HINTS = {
     "overview": "p profile  s save  d delete  i import  o export  M models  R register  F forget  g start  X stop  m port  ? help",
-    "model": "Up/Down move  Enter edit  Left/Right cycle  g start  X stop  ? help",
-    "generation": "Up/Down move  Enter edit  Left/Right cycle  g start  X stop  ? help",
-    "server": "Up/Down move  Enter edit  Left/Right cycle  g start  X stop  m port  ? help",
-    "advanced": "Up/Down move  Enter edit  Left/Right cycle  g start  X stop  ? help",
-    "logs": "Up/Down scroll  f follow  g start  X stop  ? help",
+    "model": "Up/Down move  Enter edit  Left/Right cycle  p profile  s save  g start  X stop  ? help",
+    "generation": "Up/Down move  Enter edit  Left/Right cycle  p profile  s save  g start  X stop  ? help",
+    "server": "Up/Down move  Enter edit  Left/Right cycle  p profile  s save  m port  ? help",
+    "advanced": "Up/Down move  Enter edit  Left/Right cycle  p profile  s save  g start  X stop  ? help",
+    "logs": "Up/Down scroll  f follow  p profile  s save  g start  X stop  ? help",
 }
 
 
@@ -307,7 +307,8 @@ class Tui:
         try:
             cfg = self.api.load_profile(name)
         except ApiError as e:
-            self._post(lambda: self._say("err", str(e)))
+            message = str(e)
+            self._post(lambda: self._say("err", message))
             return
         self._post(lambda: self._profile_loaded(name, cfg))
 
@@ -334,7 +335,8 @@ class Tui:
         try:
             self.api.save_profile(name, cfg)
         except ApiError as e:
-            self._post(lambda: self._say("err", "; ".join(e.errors)))
+            message = "; ".join(e.errors)
+            self._post(lambda: self._say("err", message))
             return
         self._post(lambda: self._after_save(name, cfg))
 
@@ -357,7 +359,8 @@ class Tui:
         try:
             self.api.delete_profile(name)
         except ApiError as e:
-            self._post(lambda: self._say("err", str(e)))
+            message = str(e)
+            self._post(lambda: self._say("err", message))
             return
         self._post(lambda: self._after_delete(name))
 
@@ -407,7 +410,8 @@ class Tui:
         try:
             self.api.register_model(name, cfg)
         except ApiError as e:
-            self._post(lambda: self._say("err", "; ".join(e.errors)))
+            message = "; ".join(e.errors)
+            self._post(lambda: self._say("err", message))
             return
 
         def done():
@@ -434,7 +438,8 @@ class Tui:
         try:
             self.api.forget_model(name)
         except ApiError as e:
-            self._post(lambda: self._say("err", str(e)))
+            message = str(e)
+            self._post(lambda: self._say("err", message))
             return
 
         def done():
@@ -457,7 +462,8 @@ class Tui:
         try:
             r = self.api.import_config(path)
         except ApiError as e:
-            self._post(lambda: self._say("err", "; ".join(e.errors)))
+            message = "; ".join(e.errors)
+            self._post(lambda: self._say("err", message))
             return
         self._post(lambda: self._import_done(path, r))
 
@@ -487,10 +493,12 @@ class Tui:
             r = self.api.export_config(path, cfg, overwrite)
         except ApiError as e:
             if e.status == 409 and not overwrite:
-                self._post(lambda: self._confirm(f"{e.message} Replace it? (y/n)",
+                message = f"{e.message} Replace it? (y/n)"
+                self._post(lambda: self._confirm(message,
                                                  lambda: self._spawn(lambda: self._export_work(path, cfg, True))))
             else:
-                self._post(lambda: self._say("err", "; ".join(e.errors)))
+                errors = "; ".join(e.errors)
+                self._post(lambda: self._say("err", errors))
             return
         self._post(lambda: self._say("ok", f"{r.get('exported', path)} is a v2 config"))
 
@@ -513,7 +521,8 @@ class Tui:
         try:
             r = self.api.start(cfg, name)
         except ApiError as e:
-            self._post(lambda: self._start_done(False, "; ".join(e.errors)))
+            message = "; ".join(e.errors)
+            self._post(lambda: self._start_done(False, message))
             return
         self._post(lambda: self._start_done(True, "", r))
 
@@ -547,7 +556,8 @@ class Tui:
         try:
             self.api.stop()
         except ApiError as e:
-            self._post(lambda: self._stop_done(str(e)))
+            message = str(e)
+            self._post(lambda: self._stop_done(message))
             return
         self._post(lambda: self._stop_done(""))
 
@@ -574,7 +584,8 @@ class Tui:
         try:
             r = self.api.panel_port(port)
         except ApiError as e:
-            self._post(lambda: self._say("err", str(e)))
+            message = str(e)
+            self._post(lambda: self._say("err", message))
             return
         self._post(lambda: self._moved(r))
 
@@ -686,6 +697,23 @@ class Tui:
             return self._move_port()
         if sym == "w":
             return self._show_endpoint()
+        # the form's own actions, from any page: they act on the form, not on the page it shows
+        if sym == "p":
+            return self._pick_profile()
+        if sym == "s":
+            return self._save()
+        if sym == "d":
+            return self._delete_profile()
+        if sym == "i":
+            return self._import()
+        if sym == "o":
+            return self._export()
+        if sym == "M":
+            return self._pick_model()
+        if sym == "R":
+            return self._register()
+        if sym == "F":
+            return self._forget_model()
         if self.page == "overview":
             return self._overview_key(sym)
         if self.page == "logs":
@@ -706,22 +734,6 @@ class Tui:
         self.quit_requested = True
 
     def _overview_key(self, sym: str) -> None:
-        if sym == "p":
-            return self._pick_profile()
-        if sym == "s":
-            return self._save()
-        if sym == "d":
-            return self._delete_profile()
-        if sym == "i":
-            return self._import()
-        if sym == "o":
-            return self._export()
-        if sym == "M":
-            return self._pick_model()
-        if sym == "R":
-            return self._register()
-        if sym == "F":
-            return self._forget_model()
         if sym in ("up", "down"):
             return self._move_focus(-1 if sym == "up" else 1)
         if sym == "enter":
@@ -1163,6 +1175,48 @@ def _init_colors() -> dict:
     return attrs
 
 
+RAW_ARROWS = {(91, 65): "up", (79, 65): "up",                 # ESC [ A and ESC O A, and their kin:
+              (91, 66): "down", (79, 66): "down",             # the arrows of a terminal that did not switch
+              (91, 67): "right", (79, 67): "right",          # to the application mode its terminfo describes
+              (91, 68): "left", (79, 68): "left",
+              (91, 72): "home", (79, 72): "home",
+              (91, 70): "end", (79, 70): "end"}
+
+
+def _push_back(scr, key: int) -> None:
+    """One key back to the screen's input: a window has no ungetch of its own and the module's needs the
+    screen initscr made, so a test stands a recorder in through the window's own attribute."""
+    import curses
+    ungetch = getattr(scr, "ungetch", None)
+    (ungetch or curses.ungetch)(key)
+
+
+def _peek_arrow(scr) -> str | None:
+    """An Esc the screen's terminfo did not decode: the bytes that follow are read a moment ahead, and an
+    arrow in either of its two forms is returned. Anything else goes back to the screen as its own keys,
+    and the Esc stands: a cancel must never eat what was typed after it."""
+    import curses
+    scr.timeout(20)
+    try:
+        second = scr.getch()
+        if second == -1 or second not in (91, 79):            # ESC [ or ESC O heads an arrow
+            if second != -1:
+                _push_back(scr, second)
+            return "esc"
+        third = scr.getch()
+        if third == -1:
+            _push_back(scr, second)
+            return "esc"
+        sym = RAW_ARROWS.get((second, third))
+        if sym is None:
+            _push_back(scr, third)
+            _push_back(scr, second)
+            return "esc"
+        return sym
+    finally:
+        scr.timeout(200)
+
+
 def _symbol(key: int) -> str | None:
     """One getch() as the model's key names."""
     import curses
@@ -1250,9 +1304,12 @@ def _loop(scr, tui: Tui) -> None:
         key = scr.getch()
         if key == curses.KEY_RESIZE:
             continue
-        sym = _symbol(key)
-        if sym is None:
-            continue
+        if key == 27:
+            sym = _peek_arrow(scr)
+        else:
+            sym = _symbol(key)
+            if sym is None:
+                continue
         if sym == "pgup" or sym == "pgdn":
             delta = -10 if sym == "pgup" else 10
             if tui.page == "logs":

@@ -144,6 +144,45 @@ class Frame(unittest.TestCase):
         self.assertIn("careful", text)
 
 
+class ArrowFallback(unittest.TestCase):
+    """The arrow keys of a terminal that did not switch to the application mode its terminfo describe arrive
+    as raw bytes; _peek_arrow decodes them and gives back anything that is not one of them."""
+
+    class FakeScr:
+        def __init__(self, keys):
+            self.keys = list(keys)
+            self.timeouts = []
+            self.ungets = []
+
+        def getch(self):
+            return self.keys.pop(0) if self.keys else -1
+
+        def ungetch(self, k):
+            self.ungets.append(k)
+
+        def timeout(self, ms):
+            self.timeouts.append(ms)
+
+    def test_both_arrow_forms_decode(self):
+        for seq, want in (((91, 65), "up"), ((79, 65), "up"), ((91, 66), "down"), ((79, 66), "down"),
+                          ((91, 67), "right"), ((91, 68), "left"), ((91, 72), "home"), ((91, 70), "end")):
+            scr = self.FakeScr(list(seq))
+            self.assertEqual(dtui._peek_arrow(scr), want, seq)
+            self.assertEqual(scr.timeouts, [20, 200])
+
+    def test_a_lone_esc_stands(self):
+        scr = self.FakeScr([])
+        self.assertEqual(dtui._peek_arrow(scr), "esc")
+
+    def test_what_is_not_an_arrow_goes_back(self):
+        scr = self.FakeScr([120])                       # Esc, then a key of its own
+        self.assertEqual(dtui._peek_arrow(scr), "esc")
+        self.assertEqual(scr.ungets, [120])
+        scr = self.FakeScr([91, 120])                   # Esc [ then something that is not an arrow
+        self.assertEqual(dtui._peek_arrow(scr), "esc")
+        self.assertEqual(scr.ungets, [120, 91])         # the bytes come back in order
+
+
 class Keys(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -303,6 +342,32 @@ class ProfilesAndModels(unittest.TestCase):
         act(self.t, "g")
         self.assertEqual(self.t.message, ("err", "name the model file first"))
 
+    def test_a_refused_save_says_so_instead_of_crashing(self):
+        """Basalt refuses a config it will not take; the panel's words reach the message line -- the deferred
+        error lambdas must not crash on the exception's unbinding after the except block."""
+        self.t.values["model"] = str(self.dir / "m.basalt")
+        self.t.values["max-running"] = "99"          # Basalt: expected 1..64
+        self.t.key("s")
+        for ch in "bad":
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.assertEqual(self.t.message[0], "err")
+        self.assertIn("1..64", self.t.message[1])
+        self.assertEqual(self.t.profile_sel, "")
+
+    def test_a_refused_start_says_so(self):
+        self.t.values["model"] = str(self.dir / "m.basalt")
+        act(self.t, "g")
+        self.assertEqual(self.t.message[0], "err")
+        self.assertIn("engine binary is missing", self.t.message[1])
+        self.assertFalse(self.t.busy)
+
+    def test_stopping_nothing_says_so(self):
+        act(self.t, "X")
+        self.assertEqual(self.t.message[0], "err")
+        self.assertIn("not running", self.t.message[1])
+        self.assertFalse(self.t.busy)
+
     def test_a_clean_start_keeps_the_run_config(self):
         """The panel resolves the form's relative paths into the run config; the form keeps what it runs, so
         a clean start does not read as changed settings (bugs.md #9)."""
@@ -386,6 +451,8 @@ class PtySmoke(unittest.TestCase):
                         os.write(master, b"2")                       # the Model page
                         sent_model = True
                     if sent_model and not quit_sent and len(out) > 900:
+                        os.write(master, b"\x1b[B\n")                # down, and the field's edit opens
+                        os.write(master, b"\x1b")                    # Esc cancels it again
                         os.write(master, b"q")                       # quit: nothing runs, so it ends at once
                         quit_sent = True
                     try:

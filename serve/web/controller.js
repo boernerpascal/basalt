@@ -13,6 +13,12 @@ const el = (tag, cls, text) => {
 };
 const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour12: false });
 const giB = (n) => `${(n / 1024 ** 3).toFixed(1)} GiB`;
+/* A path's last part, whichever of the two separators the platform that wrote it used: a Windows path
+   C:\models\foo.basalt ends in foo.basalt like any other. */
+const baseName = (p) => {
+  const i = Math.max(String(p).lastIndexOf("/"), String(p).lastIndexOf("\\"));
+  return i < 0 ? String(p) : String(p).slice(i + 1);
+};
 
 /* The same object as one string whatever order its keys arrived in: a config that differs from another only
    in the order its keys came in is the same config, and the notes must not cry wolf over that. */
@@ -38,6 +44,7 @@ let busy = false;                // an action is in flight: no second click
 let portWarnDismissed = false;   // the taken-port banner, dismissed by hand for this visit
 let state = { state: "stopped" };
 let defaultsCfg = null;         // the data dir's defaults.json, what a new settings page opens with
+let defaultsError = "";         // what the panel said when that file could not be read
 let logCursor = 0;
 let currentPage = "overview";   // which workspace page the shell shows
 const RECENT = [];              // the last few log lines, for the overview's activity card
@@ -96,32 +103,49 @@ function fieldSection(cfg) {
 }
 
 /* A field's value as the form shows it: the model entry's own key wins over the shared engine's, Basalt's
-   precedence. Absent everywhere: "" (omitted). */
+   precedence. An entry-section field reads the shared engine when the entry carries no key of its own --
+   the engine value is what Basalt would use, and losing it from the form would lose it from the export.
+   Absent everywhere: "" (omitted). */
 function readValue(cfg, f) {
   const s = fieldSection(cfg);
-  let v;
-  if (f.where === "entry") v = s.entry[f.key];
-  else v = (f.key in s.entry) ? s.entry[f.key] : s[f.where][f.key];
+  const home = f.where === "entry" ? "engine" : f.where;
+  let v = (f.key in s.entry) ? s.entry[f.key] : s[home][f.key];
   if (v === undefined || v === null) return "";
   if (f.type === "tri") return v === true ? "true" : v === false ? "false" : String(v);
   if (typeof v === "boolean") return String(v);
   return String(v);
 }
 
-/* The config as the form says it: the loaded object with every form field cleared from every section and the
-   fields with values set at their canonical one, so a stale copy of a key cannot win over the form. */
+/* The config as the form says it. With one model, every form field is cleared from every section and the
+   fields with values set at their canonical one, so a stale copy of a key cannot win over the form. With
+   several models a key keeps the section the file put it in: moving the first model's key into the shared
+   engine would apply it to every other model, and moving a shared engine key into the first model would
+   take its default away from them. */
 function buildConfig() {
   const cfg = base ? JSON.parse(JSON.stringify(base)) : { version: 2, models: [{}] };
   if (cfg.version === undefined) cfg.version = 2;
   const s = fieldSection(cfg);
+  const shared = Array.isArray(cfg.models) && cfg.models.length > 1;
   const errors = [];
   for (const f of FIELDS) {
-    delete s.entry[f.key];
-    delete s.engine[f.key];
-    delete s.server[f.key];
     const input = inputOf(f);
     const raw = (input.value || "").trim();
-    if (!raw) continue;
+    if (!raw) {
+      // an empty field is an omitted option: the key goes from every section the form controls
+      delete s.entry[f.key];
+      delete s.engine[f.key];
+      delete s.server[f.key];
+      continue;
+    }
+    let where = f.where;
+    if (shared && f.where !== "server") {
+      where = (f.key in s.entry) ? "entry" : (f.key in s.engine) ? "engine" : f.where;
+    }
+    if (!shared) {
+      delete s.entry[f.key];
+      delete s.engine[f.key];
+      delete s.server[f.key];
+    }
     let v;
     if (f.type === "int") {
       v = Number(raw);
@@ -140,7 +164,7 @@ function buildConfig() {
     } else {
       v = raw;
     }
-    s[f.where][f.key] = v;
+    s[where][f.key] = v;
   }
   return { cfg, errors };
 }
@@ -235,12 +259,23 @@ function onFieldChange() {
           ctx > BIG_CONTEXT
             ? `A context of ${ctx} tokens is large: the KV cache grows with it and one long conversation can hold most of the pool. Basalt's memory floors still apply.`
             : byKey["max-context"].hint);
-  // the GPU rules Basalt checks at start
-  const gpu = v("gpu"), mode2 = v("gpu-mode");
-  const cards = gpu === "all" ? -1 : gpu ? gpu.split(",").filter(Boolean).length : 1;
-  const many = cards !== 1;
-  setHint(byKey["gpu-mode"], many && !mode2 ? "err" : null,
-          many && !mode2 ? `gpu names ${cards === -1 ? "every card" : cards + " cards"}: Basalt needs a gpu-mode (peer, split, tensor or pool)` : byKey["gpu-mode"].hint);
+  // the GPU rules Basalt checks at start: a mode needs two or more cards named, shares need two or more
+  // cards, and gpu "all" leaves the card count to the engine, so it warns of nothing
+  const gpu = v("gpu"), mode2 = v("gpu-mode"), share = v("gpu-share");
+  const cards = gpu === "all" ? null : (gpu ? gpu.split(",").filter(Boolean).length : 1);
+  const shown = gpu || "0";
+  const modeBad = cards !== null && cards > 1 && !mode2
+    ? `gpu names ${cards} cards: Basalt needs a gpu-mode (peer, split, tensor or pool)`
+    : cards === 1 && mode2
+      ? `gpu-mode ${mode2}: gpu names one card (gpu "${shown}"); a mode needs two or more`
+      : null;
+  setHint(byKey["gpu-mode"], modeBad ? "err" : null, modeBad || byKey["gpu-mode"].hint);
+  const shareBad = cards === 1 && share
+    ? `gpu-share: gpu names one card (gpu "${shown}"); shares need two or more`
+    : mode2 === "pool" && share
+      ? "gpu-share is unavailable with gpu-mode pool: each GPU runs a full replica"
+      : null;
+  setHint(byKey["gpu-share"], shareBad ? "err" : null, shareBad || byKey["gpu-share"].hint);
   // the server's address
   const host = v("host");
   setHint(byKey.host, host && !["127.0.0.1", "localhost", "::1"].includes(host) ? "warn" : null,
@@ -278,7 +313,7 @@ function updateOverview() {
   const v = (k) => (document.getElementById("f-" + k)?.value || "").trim();
   const byKey = Object.fromEntries(FIELDS.map((f) => [f.key, f]));
   const model = v("model");
-  $("#ov-name").textContent = (modelInfo && modelInfo.name) || (model ? model.split("/").pop() : "no model yet");
+  $("#ov-name").textContent = (modelInfo && modelInfo.name) || (model ? baseName(model) : "no model yet");
   $("#ov-path").textContent = model || "—";
   const chips = $("#ov-chips");
   chips.textContent = "";
@@ -314,7 +349,7 @@ function urlHost(h) {
 function updateSummary() {
   const v = (k) => (document.getElementById("f-" + k)?.value || "").trim();
   const model = v("model");
-  $("#s-model").textContent = model ? model.split("/").pop() : "none";
+  $("#s-model").textContent = model ? baseName(model) : "none";
   $("#s-gpu").textContent = v("gpu") || "default";
   $("#s-ctx").textContent = v("max-context") ? `${v("max-context")} tokens` : "default 8192";
   const host = v("host") || "127.0.0.1", port = v("port") || "8080";
@@ -356,10 +391,11 @@ function showMsg(kind, title, items) {
   m.textContent = "";
   const bd = el("div", "bd");
   bd.append(el("b", null, title));
-  const ul = el("ul");
-  for (const x of items || []) ul.append(el("li", null, String(x)));
-  if (!items || !items.length) ul.append(el("li", null, ""));
-  bd.append(ul);
+  if (items && items.length) {
+    const ul = el("ul");
+    for (const x of items) ul.append(el("li", null, String(x)));
+    bd.append(ul);
+  }
   m.append(bannerIcon(kind), bd);
 }
 function hideMsg() { $("#msg").hidden = true; }
@@ -438,7 +474,7 @@ async function refreshProfiles(select) {
   first.value = "";
   sel.append(first);
   for (const p of r.profiles || []) {
-    const o = el("option", null, p.error ? `${p.name} (unreadable)` : `${p.name} — ${p.alias || (p.model ? p.model.split("/").pop() : "no model")}:${p.port}`);
+    const o = el("option", null, p.error ? `${p.name} (unreadable)` : `${p.name} — ${p.alias || (p.model ? baseName(p.model) : "no model")}:${p.port}`);
     o.value = p.name;
     sel.append(o);
   }
@@ -487,6 +523,9 @@ async function deleteProfile() {
     return showMsg("err", "cannot delete", e.errors || [e.message]);
   }
   $("#pname").value = "";
+  // the deleted profile is gone from the dropdown and must not stay in the form either: back to new settings
+  savedJson = null;
+  applyConfig(defaultsCfg ? JSON.parse(JSON.stringify(defaultsCfg)) : { version: 2, models: [{}] });
   await refreshProfiles("");
   showMsg("ok", "deleted", [`profile ${name} deleted`]);
 }
@@ -501,8 +540,12 @@ async function importConfig() {
     return showMsg("err", "cannot import", e.errors || [e.message]);
   }
   applyConfig(r.config);
-  const stem = path.split("/").pop().replace(/\.json$/i, "").replace(/[^A-Za-z0-9._-]/g, "_");
-  if (!$("#pname").value.trim()) $("#pname").value = stem.slice(0, 64);
+  // the import is new settings: it must not stay tied to the profile that was selected, or a later Save
+  // would overwrite that profile with the imported config
+  const stem = baseName(path).replace(/\.json$/i, "").replace(/[^A-Za-z0-9._-]/g, "_");
+  $("#prof").value = "";
+  $("#del").disabled = true;
+  $("#pname").value = stem.slice(0, 64);
   savedJson = stableJson(buildConfig().cfg);
   updateNotes();
   fetchModelInfo();
@@ -525,10 +568,11 @@ async function exportConfig(overwrite) {
 }
 
 async function movePanel() {
-  if (busy) return;
+  if (busy) return showMsg("warn", "one action at a time", ["the panel is busy with another action; wait for it to finish"]);
   const port = Number($("#panel-port").value);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return showMsg("err", "the panel's port", ["a whole number 1..65535"]);
   busy = true;
+  renderButtons();
   try {
     const r = await api("POST", "/api/panel-port", { port });
     if (r.moved) {
@@ -546,18 +590,27 @@ async function movePanel() {
 
 /* ---- start, stop, the state ---- */
 async function startServer() {
-  if (busy) return;
+  if (busy) return showMsg("warn", "one action at a time", ["the panel is busy with another action; wait for it to finish"]);
   const built = buildConfig();
   const problems = [...built.errors];
   const model = (inputOf(FIELDS.find((f) => f.key === "model")).value || "").trim();
   if (!model) problems.push("name the model file first");
   if (problems.length) return showMsg("err", "the form has mistakes", problems);
   busy = true;
-  $("#start").disabled = true;
+  renderButtons();
   try {
-    await api("POST", "/api/start", { config: built.cfg, name: $("#prof").value || $("#pname").value.trim() });
+    const r = await api("POST", "/api/start", { config: built.cfg, name: $("#prof").value || $("#pname").value.trim() });
     hideMsg();
-    base = built.cfg;
+    // the panel resolved the form's relative paths into the run config: the form keeps what it runs, so a
+    // clean start does not read as changed settings
+    const run = r && r.status && r.status.running_config;
+    if (run && Array.isArray(run.models) && run.models[0] && typeof run.models[0].model === "string" && run.models[0].model) {
+      base = run;
+      inputOf(FIELDS.find((f) => f.key === "model")).value = run.models[0].model;
+    } else {
+      base = built.cfg;
+    }
+    onFieldChange();
     await poll();
   } catch (e) {
     showMsg("err", "Basalt refused the start", e.errors || [e.message]);
@@ -568,7 +621,7 @@ async function startServer() {
 }
 
 async function stopServer() {
-  if (busy) return;
+  if (busy) return showMsg("warn", "one action at a time", ["the panel is busy with another action; wait for it to finish"]);
   busy = true;
   renderButtons();
   try {
@@ -725,12 +778,17 @@ function init() {
       return showMsg("err", "the panel's fields did not load", e.errors || [e.message]);
     }
     try {
-      defaultsCfg = (await api("GET", "/api/defaults")).config;
+      const d = await api("GET", "/api/defaults");
+      defaultsCfg = d.config;
+      defaultsError = d.error || "";
     } catch {
       defaultsCfg = null;                       // no defaults file: an empty form
     }
     buildForm();
     applyConfig(defaultsCfg ? JSON.parse(JSON.stringify(defaultsCfg)) : { version: 2, models: [{}] });
+    if (defaultsError)
+      showMsg("warn", "the defaults file could not be read",
+              [defaultsError, "the form opens empty; repair it in the data dir or remove it"]);
     fetchModelInfo();                    // the overview's model card reads the pack the way a typed path does
     loadModels();
   $("#model-select").addEventListener("change", () => {
@@ -769,8 +827,8 @@ function init() {
     const name = ev.target.value;
     $("#del").disabled = !name;
     if (!name) {
-      applyConfig(defaultsCfg ? JSON.parse(JSON.stringify(defaultsCfg)) : { version: 2, models: [{}] });
       savedJson = null;
+      applyConfig(defaultsCfg ? JSON.parse(JSON.stringify(defaultsCfg)) : { version: 2, models: [{}] });
       $("#pname").value = "";
       hideMsg();
       return;

@@ -42,7 +42,7 @@ if sys.version_info < (3, 12):
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT  # noqa: E402
-from serve.config import CONFIG_PATHS, build_parser, load_config_file, parse_settings, read_config  # noqa: E402
+from serve.config import CONFIG_PATHS, build_parser, load_config_file, parse_settings  # noqa: E402
 from serve.engine import lifeline  # noqa: E402
 from serve.engine.modelfile import sampling_defaults  # noqa: E402
 from serve.engine.vision import check_gpu  # noqa: E402
@@ -78,7 +78,7 @@ FIELD_DEFS: list[dict] = [
     {"key": "gpu-mode", "where": "entry", "type": "select", "group": "model", "label": "GPU mode",
      "options": [["", "default"], ["peer", "peer"], ["split", "split"], ["tensor", "tensor"], ["pool", "pool"]],
      "hint": "What two or more cards do together. Required when gpu names two or more; an error with one."},
-    {"key": "gpu-share", "where": "entry", "type": "text", "group": "model", "label": "GPU shares", "ph": "3,1",
+    {"key": "gpu-share", "where": "entry", "type": "text", "group": "model", "label": "GPU shares", "ph": "by the mode",
      "hint": "Relative shares, one positive number per card. Empty: by the mode."},
     {"key": "max-context", "where": "engine", "type": "int", "group": "model", "label": "Max context", "unit": "tokens",
      "ph": "8192", "hint": "The longest context; every slot reaches it. The KV cache grows with it."},
@@ -494,7 +494,14 @@ class ManagedServer:
             scoped = spawn_argv is None and bool(scope_prefix())
             # a scoped child is systemd-run: on the panel's death it must get TERM, which it forwards to the
             # scope, so the server ends the clean way instead of being left running in its scope
-            self.proc = _popen_piped(argv, death=signal.SIGTERM if scoped else None)
+            try:
+                self.proc = _popen_piped(argv, death=signal.SIGTERM if scoped else None)
+            except OSError as e:
+                # the spawn failed: nothing runs, and the state must not stay "starting" -- that would make
+                # the panel busy forever, refuse a stop and a second start alike
+                self.proc = None
+                self.state, self.error = "failed", f"cannot start the server: {e}"
+                raise
         threading.Thread(target=self._pump, daemon=True, name="server-output").start()
         threading.Thread(target=self._monitor, daemon=True, name="server-monitor").start()
 
@@ -723,8 +730,9 @@ class Controller:
         return self.port_warning
 
     def _idle(self) -> bool:
-        """A daemon panel ends when it has no server to manage and nothing has asked for the state for a while."""
-        return self.managed.state == "stopped" and time.time() - self._last_poll > IDLE_S
+        """A daemon panel ends when it has no server to manage and nothing has asked for the state for a while.
+        A server that ended on its own (failed) is no server to manage either."""
+        return self.managed.state in ("stopped", "failed") and time.time() - self._last_poll > IDLE_S
 
     def _idle_watch(self):
         while not self._stop.wait(5.0):
@@ -745,18 +753,23 @@ class Controller:
 
     def rebind_port(self, port: int) -> bool:
         """Move the panel's own socket to `port` (the page then reopens there): False when it is taken or the
-        panel is stopping."""
+        panel is stopping. The move happens before the answer goes out, so a "moved" is a move that happened;
+        the old listening socket closes once the new one listens, and the connection answering keeps working."""
         if self._stop.is_set() or not port_free(self.host, port):
             return False
         with self._swap:
             if self._stop.is_set():
                 return False
-            old, self.httpd = self.httpd, Server((self.host, port), self.handler)
+            try:
+                fresh = Server((self.host, port), self.handler)
+            except OSError:
+                return False                           # taken between the check above and this bind
+            old, self.httpd = self.httpd, fresh
             self.port = port
             self.port_warning = ""                      # the move answered it
             write_panel_addr(self.data_dir, self.host, port)
-            old.shutdown()
-            old.server_close()
+        old.shutdown()
+        old.server_close()
         return True
 
     def shutdown(self) -> None:
@@ -777,20 +790,26 @@ class Controller:
 
     def load_defaults(self) -> tuple[dict | None, str]:
         """The settings the form opens with when no saved profile is being edited: the data directory's
-        defaults.json, a v2 config like any other -- the machine's own, never shipped. (config, error)."""
+        defaults.json, a v2 config like any other -- the machine's own, never shipped. Its relative paths
+        resolve against the data dir, the rule Basalt applies to a config file's own directory. (config, error)."""
         path = self.data_dir / "defaults.json"
         if not path.exists():
             return None, ""
         try:
-            return read_json_file(path), ""
+            cfg = read_json_file(path)
         except ValueError as e:
             return None, str(e)
+        resolve_paths(cfg, self.data_dir)
+        return cfg, ""
 
     def state(self) -> dict:
         snap = self.managed.snapshot()
         host, port = snap["host"], snap["port"]
+        alive = snap["state"] in ("starting", "loading", "ready", "stopping")
         return {**snap,
-                "endpoint": f"http://{url_host(host)}:{port}/" if port else None,
+                # the endpoint belongs to a server that is or is becoming up: after a stop or a failure it is
+                # gone, and a page must not keep offering it
+                "endpoint": f"http://{url_host(host)}:{port}/" if alive and port else None,
                 "engine_bin": self.engine_bin, "engine_bin_found": os.path.exists(self.engine_bin),
                 "data_dir": str(self.data_dir), "controller_port": self.port,
                 "port_warning": self.port_warning}
@@ -817,8 +836,12 @@ class Controller:
         return out
 
     def load_profile(self, name) -> dict:
-        cfg = read_json_file(profile_path(self.data_dir, name))
-        read_config(str(profile_path(self.data_dir, name)))       # Basalt's own format and version checks
+        path = profile_path(self.data_dir, name)
+        cfg = read_json_file(path)
+        # Basalt's own checks on the file: a profile whose shape Basalt would refuse is refused here too,
+        # never silently repaired into a config the form would then write back changed
+        load_config_file(str(path), config_parser())
+        resolve_paths(cfg, path.parent)                           # relative paths resolve against the file's dir
         return cfg
 
     def save_profile(self, name, cfg) -> Path:
@@ -859,8 +882,9 @@ class Controller:
 
     def seed_models(self) -> None:
         """A machine whose defaults.json describes one pack gets that pack in the dropdown, so the starting
-        page is never empty. What is registered is never overwritten."""
-        if self.models_path().exists():
+        page is never empty. What is registered is never overwritten; a registry emptied of every model
+        seeds again from the defaults."""
+        if self.load_models():
             return
         cfg, _ = self.load_defaults()
         if not isinstance(cfg, dict):
@@ -1113,8 +1137,11 @@ def make_handler(ctrl: Controller):
                         return self._json(200, {"port": port, "moved": False})
                     if not port_free(ctrl.host, port):
                         return self._json(409, {"error": {"message": f"port {port} on {ctrl.host} is already in use"}})
-                    # the answer goes out first; the socket moves a moment later so the reply can finish
-                    threading.Thread(target=_rebind_soon, args=(ctrl, port), daemon=True).start()
+                    # the move happens before the answer: a "moved" is a move that happened, and the page
+                    # never reopens onto a port the panel failed to take
+                    if not ctrl.rebind_port(port):
+                        return self._json(409, {"error": {"message": f"port {port} on {ctrl.host} was taken before "
+                                                                      "the panel could move; try another"}})
                     return self._json(200, {"port": port, "moved": True})
                 if path == "/api/config/import":
                     target = req.get("path")
@@ -1132,7 +1159,9 @@ def make_handler(ctrl: Controller):
                     cfg, target = req.get("config"), req.get("path")
                     if not isinstance(cfg, dict):
                         return self._json(400, {"errors": ["send {\"path\": ..., \"config\": {...}}"]})
-                    errors = validate_config(cfg, ctrl.data_dir / "runs")
+                    cfg = json.loads(json.dumps(cfg))
+                    resolve_form_paths(cfg)               # the export stands by itself: paths absolute, the rule
+                    errors = validate_config(cfg, ctrl.data_dir / "runs")   # Basalt applies to a config file
                     if errors:
                         return self._json(400, {"errors": errors})
                     if not isinstance(target, str) or not target.strip().lower().endswith(".json"):
@@ -1180,12 +1209,6 @@ def make_handler(ctrl: Controller):
                 return self._json(400, {"errors": [str(e)]})
 
     return Handler
-
-
-def _rebind_soon(ctrl: Controller, port: int) -> None:
-    time.sleep(0.3)
-    if not ctrl.rebind_port(port):
-        ctrl.logs.add("controller", f"warning: the panel stayed on port {ctrl.port}: {port} was taken or the stop came")
 
 
 def _split(target: str) -> tuple[str, str]:

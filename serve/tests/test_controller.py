@@ -22,6 +22,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve import controller as ctl  # noqa: E402
 from serve import paths  # noqa: E402
+from serve.config import read_config  # noqa: E402
 from serve.util.logbuf import LogBuffer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -252,7 +253,7 @@ class RoundTrip(unittest.TestCase):
         p = self.dir / "old.json"
         p.write_text(json.dumps(old))
         with self.assertRaises(ValueError) as cm:
-            ctl.read_config(str(p))
+            read_config(str(p))
         self.assertIn("upgrade", str(cm.exception))
         not_json = self.dir / "broken.json"
         not_json.write_text("{not json")
@@ -459,6 +460,39 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(st["exit_code"], 3)
         self.assertIn("exit status 3", st["error"])
 
+    def test_a_failed_spawn_leaves_nothing_running(self):
+        """A spawn that fails is a failure, not a hang: the state must not stay "starting", which would keep
+        the panel busy, refuse a stop and a second start alike (bugs.md #7)."""
+        with self.assertRaises(OSError):
+            self.ctl.start(make_cfg(self.model, free_port()), "t",
+                           spawn_argv=["/nonexistent/definitely-not-a-binary"])
+        m = self.ctl.managed
+        self.assertEqual(m.state, "failed")
+        self.assertFalse(m.busy())
+        self.assertIsNone(m.proc)
+        with self.assertRaises(RuntimeError):
+            m.stop()
+        self.ctl.start(make_cfg(self.model, free_port()), "t2", spawn_argv=self.spawn)
+        self.wait_state({"loading", "ready"})
+
+    def test_the_endpoint_goes_with_the_server(self):
+        """The endpoint belongs to a server that is up: after a stop it is gone, and a page must not keep
+        offering it (bugs.md #8)."""
+        port = self.start()
+        self.wait_state({"ready"})
+        self.assertEqual(self.ctl.state()["endpoint"], f"http://127.0.0.1:{port}/")
+        self.ctl.stop()
+        self.wait_state({"stopped"})
+        self.assertIsNone(self.ctl.state()["endpoint"])
+
+    def test_a_failed_server_lets_the_daemon_panel_end(self):
+        """A daemon panel whose server crashed has nothing to manage: it ends by itself like a stopped one
+        (bugs.md #20)."""
+        c = ctl.Controller("127.0.0.1", free_port(), self.dir / "d-failed", "/nonexistent/basalt", daemon=True)
+        c._last_poll = time.time() - (ctl.IDLE_S + 1)
+        c.managed.state = "failed"
+        self.assertTrue(c._idle())
+
     def test_an_occupied_port_is_refused_and_left_alone(self):
         squatter = socket.socket()
         squatter.bind(("127.0.0.1", 0))
@@ -662,6 +696,21 @@ class HttpGuards(unittest.TestCase):
         c.seed_models()
         self.assertEqual(c.load_models(), [])             # no defaults and no registry: nothing to seed
 
+    def test_an_emptied_registry_seeds_again_from_the_defaults(self):
+        """Forgetting every registered model leaves an existing but empty models.json; the defaults still
+        seed the dropdown, or the starting page stays empty after a deliberate forget (bugs.md #22)."""
+        seed = self.dir / "seed2"
+        seed.mkdir()
+        (seed / "defaults.json").write_text(json.dumps(make_cfg(self.model, 8080, alias="qwen4")))
+        c = ctl.Controller("127.0.0.1", free_port(), seed, "/nonexistent/basalt")
+        c.seed_models()
+        self.assertEqual([m["name"] for m in c.load_models()], ["qwen4"])
+        c.forget_model("qwen4")
+        self.assertEqual(c.load_models(), [])
+        self.assertTrue(c.models_path().exists())         # the registry file is there, but empty
+        c.seed_models()
+        self.assertEqual([m["name"] for m in c.load_models()], ["qwen4"])
+
     def test_save_refuses_a_config_basalt_will_not_take(self):
         bad = make_cfg(self.model, 8080)
         bad["models"][0]["max-running"] = 99
@@ -695,6 +744,66 @@ class HttpGuards(unittest.TestCase):
         self.assertEqual(code, 200)
         code, _, _ = self.panel.request("POST", "/api/config/export", body={"path": str(out) + ".txt", "config": cfg})
         self.assertEqual(code, 400)                       # must end in .json
+
+    def test_export_makes_relative_paths_absolute(self):
+        """The exported config stands by itself: a form path typed relative resolves the way Basalt would
+        resolve it against the panel's cwd, so the export never points at the wrong file (bugs.md #3)."""
+        old_cwd = Path.cwd()
+        os.chdir(self.dir)
+        try:
+            cfg = make_cfg("m.basalt", 8080)              # m.basalt sits in the cwd
+            out = self.dir / "elsewhere" / "x.json"
+            code, _, _ = self.panel.request("POST", "/api/config/export",
+                                            body={"path": str(out), "config": cfg})
+            self.assertEqual(code, 200)
+            back = ctl.read_json_file(out)
+            self.assertEqual(back["models"][0]["model"], str(self.dir / "m.basalt"))
+        finally:
+            os.chdir(old_cwd)
+
+    def test_defaults_and_profiles_resolve_relative_paths(self):
+        """Basalt resolves a config's relative paths against the config file's own directory: the panel does
+        the same when it reads defaults.json and a profile, so the form shows what Basalt would use
+        (bugs.md #4)."""
+        (self.dir / "data" / "defaults.json").write_text(json.dumps(
+            {"version": 2, "models": [{"model": "m.basalt"}], "server": {"port": 8080}}))
+        code, body, _ = self.panel.request("GET", "/api/defaults")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["config"]["models"][0]["model"], str(self.dir / "data" / "m.basalt"))
+        profiles = self.dir / "data" / "profiles"
+        (profiles / "rel.json").write_text(json.dumps(
+            {"version": 2, "models": [{"model": "m.basalt"}], "server": {"port": 8080}}))
+        code, body, _ = self.panel.request("GET", "/api/profile?name=rel")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["config"]["models"][0]["model"], str(profiles / "m.basalt"))
+
+    def test_a_malformed_profile_is_refused_not_repaired(self):
+        """A profile whose shape Basalt would refuse is refused at load, never handed to the form to be
+        silently repaired and written back changed (bugs.md #5)."""
+        profiles = self.dir / "data" / "profiles"
+        (profiles / "bad.json").write_text(json.dumps(
+            {"version": 2, "models": {"not": "a list"}, "server": {"port": 8080}}))
+        (profiles / "key.json").write_text(json.dumps(
+            {"version": 2, "models": [{"model": "/m.basalt"}], "server": {"port": 8080, "api-key": "s3cret"}}))
+        (profiles / "shape.json").write_text(json.dumps(
+            {"version": 2, "models": [{"model": "/m.basalt"}], "engine": ["not", "an", "object"]}))
+        for name in ("bad", "key", "shape"):
+            code, _, _ = self.panel.request("GET", f"/api/profile?name={name}")
+            self.assertEqual(code, 404, name)
+
+    def test_a_move_answers_only_once_the_panel_listens_on_the_new_port(self):
+        """A "moved" is a move that happened: the answer goes out after the socket moved, so the page never
+        reopens onto a port the panel failed to take (bugs.md #19)."""
+        new = free_port()
+        code, body, _ = self.panel.request("POST", "/api/panel-port", body={"port": new})
+        self.assertEqual((code, body["moved"]), (200, True))
+        conn = http.client.HTTPConnection("127.0.0.1", new, timeout=5)   # no waiting: it listens already
+        conn.request("GET", "/api/state")
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(self.panel.ctl.port, new)
 
     def test_start_over_http_validates_before_spawning(self):
         bad = make_cfg(self.model, free_port())

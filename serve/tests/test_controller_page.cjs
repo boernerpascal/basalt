@@ -76,7 +76,7 @@ function makeCtx(fetchStub) {
       setBase: (c) => { base = c; },
       getSaved: () => savedJson,
       setState: (s) => { state = s; },
-      buildConfig, stableJson, applyConfig, loadProfile, updateNotes, pollLogs,
+      buildConfig, stableJson, applyConfig, loadProfile, updateNotes, pollLogs, readValue, onFieldChange,
     };`, sandbox, { filename: "controller.js" });
   return sandbox;
 }
@@ -86,6 +86,7 @@ const FIELDS = [
   { key: "gpu", where: "entry", type: "text", group: "model", label: "GPU" },
   { key: "gpu-mode", where: "entry", type: "select", group: "model", label: "GPU mode",
     options: [["", "default"], ["peer", "peer"]] },
+  { key: "gpu-share", where: "entry", type: "text", group: "model", label: "GPU shares" },
   { key: "max-context", where: "engine", type: "int", group: "model", label: "Max context" },
   { key: "kv", where: "engine", type: "select", group: "model", label: "KV",
     options: [["", "default"], ["int8", "int8"]] },
@@ -131,6 +132,96 @@ const FIELDS = [
   assert.equal(ctx.__t.stableJson({ b: 1, a: { y: 2, x: 3 } }),
                ctx.__t.stableJson({ a: { x: 3, y: 2 }, b: 1 }));
   assert.equal(ctx.__t.stableJson([1, { b: 2, a: 3 }]), ctx.__t.stableJson([1, { a: 3, b: 2 }]));
+}
+
+/* stand the form's inputs up for a block of tests */
+function standUpForm(ctx) {
+  const dom = ctx.document;
+  for (const f of FIELDS) {
+    const input = dom.createElement(f.type === "select" ? "select" : "input");
+    input.id = "f-" + f.key;
+    const hint = dom.createElement("div");
+    hint.id = "h-" + f.key;
+    if (f.type === "select") for (const [v, txt] of f.options) {
+      const o = dom.createElement("option");
+      o.value = v; o.textContent = txt;
+      input.append(o);
+    }
+  }
+  return dom;
+}
+
+/* bugs.md #1: an entry-section field reads the shared engine when the entry carries no key of its own */
+{
+  const ctx = makeCtx(async () => { throw new Error("unused"); });
+  const t = ctx.__t;
+  t.setFields(FIELDS);
+  standUpForm(ctx);
+  const gpu = FIELDS.find((f) => f.key === "gpu");
+  t.setBase({ version: 2, models: [{}], engine: { gpu: "0,1" }, server: {} });
+  assert.equal(t.readValue({ version: 2, models: [{}], engine: { gpu: "0,1" }, server: {} }, gpu), "0,1",
+               "the shared engine value shows in the entry-section field");
+  t.setBase({ version: 2, models: [{ gpu: "0" }], engine: { gpu: "0,1" }, server: {} });
+  assert.equal(t.readValue({ version: 2, models: [{ gpu: "0" }], engine: { gpu: "0,1" }, server: {} }, gpu), "0",
+               "the entry's own key still wins");
+}
+
+/* bugs.md #2: with several models a form key keeps the section the file put it in */
+{
+  const ctx = makeCtx(async () => { throw new Error("unused"); });
+  const t = ctx.__t;
+  t.setFields(FIELDS);
+  const dom = standUpForm(ctx);
+  dom.getElementById("f-model").value = "/m.basalt";
+  dom.getElementById("f-max-context").value = "4096";
+  dom.getElementById("f-kv").value = "int8";          // what applyConfig would have shown from the engine
+  t.setBase({ version: 2,
+              models: [{ model: "/m.basalt", "max-context": 4096 }, { model: "/n.basalt" }],
+              engine: { kv: "int8" }, server: { port: 8080 } });
+  const { cfg, errors } = t.buildConfig();
+  assert.equal(errors.length, 0);
+  assert.equal(cfg.models[0]["max-context"], 4096, "the first model's key stayed with it");
+  assert.equal(cfg.engine["max-context"], undefined, "the engine gained no copy that models[1] would inherit");
+  assert.equal(cfg.engine.kv, "int8", "the shared value stayed shared");
+  assert.equal(cfg.models[1].model, "/n.basalt", "the other model is untouched");
+  dom.getElementById("f-max-context").value = "";
+  const cleared = t.buildConfig().cfg;
+  assert.equal(cleared.models[0]["max-context"], undefined, "clearing omits it from its own section");
+}
+
+/* the GPU warnings are what Basalt's own check_gpu refuses, and nothing else (bugs.md #15) */
+{
+  const ctx = makeCtx(async () => { throw new Error("unused"); });
+  const t = ctx.__t;
+  t.setFields(FIELDS);
+  const dom = standUpForm(ctx);
+  const hintCls = (k) => dom.getElementById("h-" + k).className;
+  const set = (k, v) => { dom.getElementById("f-" + k).value = v; };
+  set("gpu", "0,1");
+  t.onFieldChange();
+  assert.match(hintCls("gpu-mode"), /err/, "two cards with no mode: Basalt needs a gpu-mode");
+  set("gpu", "all");
+  t.onFieldChange();
+  assert.doesNotMatch(hintCls("gpu-mode"), /err/, "gpu all leaves the card count to the engine: no warning");
+  set("gpu", "0");
+  set("gpu-mode", "peer");
+  t.onFieldChange();
+  assert.match(hintCls("gpu-mode"), /err/, "one card with a mode: Basalt refuses it");
+  set("gpu-mode", "");
+  set("gpu-share", "3,1");
+  t.onFieldChange();
+  assert.match(hintCls("gpu-share"), /err/, "one card with shares: Basalt refuses it");
+  set("gpu-share", "");
+  set("gpu", "0,1");
+  set("gpu-mode", "pool");
+  set("gpu-share", "3,1");
+  t.onFieldChange();
+  assert.match(hintCls("gpu-share"), /err/, "pool refuses shares");
+  set("gpu", "0,1");
+  set("gpu-mode", "peer");
+  set("gpu-share", "3,1");
+  t.onFieldChange();
+  assert.doesNotMatch(hintCls("gpu-share"), /err/, "two cards with shares: fine");
 }
 
 /* a loaded profile that keeps a form key outside its canonical section reads as saved, not unsaved */

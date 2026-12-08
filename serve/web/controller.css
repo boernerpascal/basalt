@@ -38,6 +38,8 @@
 .ctl-status[data-s="ready"] .state { color: var(--ok); }
 .ctl-status[data-s="failed"] .state { color: var(--err); }
 .ctl-status[data-s="loading"] .state { color: var(--warn); }
+.ctl-status[data-s="starting"] .state, .ctl-status[data-s="stopping"] .state { color: var(--warn); }
+.ctl-status[data-s="offline"] .state { color: var(--fg-3); }
 .ctl-status .pbar { width: 56px; height: 3px; }
 .ctl-status .pbar i { background: var(--accent); }
 .ctl-port { display: flex; align-items: center; gap: 7px; flex: none; }
@@ -85,6 +87,8 @@
 /* overview */
 .ov-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; align-items: start; }
 @media (min-width: 1400px) { .ov-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; } }
+/* wide screens: the four overview cards get the room, so endpoints and contexts do not wrap awkwardly */
+@media (min-width: 1700px) { #page-overview { max-width: 1400px; } }
 /* medium widths: two across, compact cards, so the starting page still fits one screenful */
 @media (min-width: 1000px) and (max-width: 1399px) {
   .ov-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -164,7 +168,7 @@
 
 /* ---------- buttons ---------- */
 .ctl-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 36px; padding: 0 16px;
-  border: 1px solid transparent; border-radius: 10px; white-space: nowrap; font: 600 13.5px/1 var(--font-sans); }
+  border: 1px solid transparent; border-radius: 10px; white-space: nowrap; text-decoration: none; font: 600 13.5px/1 var(--font-sans); }
 .ctl-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .ctl-btn:disabled { cursor: default; opacity: .45; }
 .ctl-btn.ember { background: var(--ember); color: #1B0A04; }

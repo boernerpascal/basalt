@@ -43,6 +43,18 @@ class FormLogic(unittest.TestCase):
         cfg["engine"].pop("max-context")
         self.assertEqual(forms.read_value(cfg, ctx), "")
 
+    def test_an_entry_field_reads_the_shared_engine(self):
+        """A shared engine value an entry-section field would use is what the form shows: losing it from the
+        form would lose it from the export (bugs.md #1)."""
+        cfg = {"version": 2, "models": [{}], "engine": {"kv": "int8", "spec": 8}, "server": {"port": 8080}}
+        kv = next(f for f in FIELDS if f["key"] == "kv")
+        self.assertEqual(forms.read_value(cfg, kv), "int8")
+        cfg["models"][0]["kv"] = "fp16"                       # the entry's own key still wins
+        self.assertEqual(forms.read_value(cfg, kv), "fp16")
+        cfg["engine"] = {"max-context": 512}
+        ctx = next(f for f in FIELDS if f["key"] == "max-context")
+        self.assertEqual(forms.read_value(cfg, ctx), "512")
+
     def test_build_config_places_and_omits(self):
         base = {"version": 2, "models": [{"model": "/m.basalt", "kv": "int8"}], "engine": {"spec": 8},
                 "server": {"port": 8080}}
@@ -56,6 +68,26 @@ class FormLogic(unittest.TestCase):
         bad = dict(values, **{"max-context": "lots"})
         cfg2, errors2 = forms.build_config(base, FIELDS, bad)
         self.assertIn("whole number", errors2[0])
+
+    def test_several_models_keep_their_sections(self):
+        """With more than one model a form key keeps the section the file put it in: moving the first model's
+        key into the shared engine would apply it to every other model, and moving a shared engine key into
+        the first model would take its default away from them (bugs.md #2)."""
+        base = {"version": 2,
+                "models": [{"model": "/m.basalt", "max-context": 4096}, {"model": "/n.basalt"}],
+                "engine": {"kv": "int8", "stall-seconds": 90},
+                "server": {"port": 8080}}
+        values = {"model": "/m.basalt", "max-context": "4096", "kv": "int8", "port": "8080"}
+        cfg, errors = forms.build_config(base, FIELDS, values)
+        self.assertEqual(errors, [])
+        self.assertEqual(cfg["models"][0]["max-context"], 4096)             # stayed with the first model
+        self.assertNotIn("max-context", cfg["engine"])                      # the engine kept no copy of it
+        self.assertEqual(cfg["engine"]["kv"], "int8")                       # the shared value stayed shared
+        self.assertEqual(cfg["engine"]["stall-seconds"], 90)                # a key the form does not edit
+        self.assertEqual(cfg["models"][1], {"model": "/n.basalt"})          # the other model is untouched
+        values2 = dict(values, **{"max-context": ""})                       # clearing it omits it from its section
+        cfg2, _ = forms.build_config(base, FIELDS, values2)
+        self.assertNotIn("max-context", cfg2["models"][0])
 
     def test_kept_and_placeholders(self):
         base = {"version": 2, "models": [{"model": "/m", "seed": 7}, {"model": "/n"}],
@@ -89,6 +121,37 @@ class FormLogic(unittest.TestCase):
         quiet = forms.field_warnings({"model": "/m", "gpu": "0"}, None, 8081)
         self.assertEqual(quiet, {})
 
+    def test_gpu_warnings_match_check_gpu(self):
+        """The form warns of what Basalt's own check_gpu refuses, and of nothing else: gpu "all" leaves the
+        card count to the engine (no warning), one card with a mode or with shares is refused, and pool
+        refuses shares (bugs.md #15)."""
+        from serve.engine.vision import check_gpu
+        warn = forms.field_warnings({"model": "/m", "gpu": "all"}, None, 8080)
+        self.assertNotIn("gpu-mode", warn)                 # check_gpu("all", None, None) accepts
+        check_gpu("all", None, None)
+        warn = forms.field_warnings({"model": "/m", "gpu": "0,1"}, None, 8080)
+        self.assertEqual(warn["gpu-mode"][0], "err")
+        self.assertIn("2 cards", warn["gpu-mode"][1])
+        warn = forms.field_warnings({"model": "/m", "gpu": "0", "gpu-mode": "peer"}, None, 8080)
+        self.assertEqual(warn["gpu-mode"][0], "err")
+        self.assertIn("one card", warn["gpu-mode"][1])
+        with self.assertRaises(ValueError):
+            check_gpu("0", "peer", None)
+        warn = forms.field_warnings({"model": "/m", "gpu": "0", "gpu-share": "3,1"}, None, 8080)
+        self.assertEqual(warn["gpu-share"][0], "err")
+        self.assertIn("one card", warn["gpu-share"][1])
+        with self.assertRaises(ValueError):
+            check_gpu("0", None, "3,1")
+        warn = forms.field_warnings({"model": "/m", "gpu": "0,1", "gpu-mode": "peer", "gpu-share": "3,1"},
+                                    None, 8080)
+        self.assertNotIn("gpu-share", warn)                # two cards with shares: fine
+        check_gpu("0,1", "peer", "3,1")
+        warn = forms.field_warnings({"model": "/m", "gpu": "0,1", "gpu-mode": "pool", "gpu-share": "3,1"},
+                                    None, 8080)
+        self.assertEqual(warn["gpu-share"][0], "err")
+        with self.assertRaises(ValueError):
+            check_gpu("0,1", "pool", "3,1")
+
 
 class ComboExtras(unittest.TestCase):
     def test_a_known_value_is_kept_as_is(self):
@@ -109,13 +172,20 @@ class ComboExtras(unittest.TestCase):
         self.assertEqual(values, ["", "fp16", "int8", "q8_0"])
         self.assertTrue(extra)
 
-    def test_the_gpu_mode_warning_names_every_card_not_every_cards(self):
-        warn = forms.field_warnings({"model": "/m", "gpu": "all"}, None, 8080)
-        self.assertEqual(warn["gpu-mode"][0], "err")
-        self.assertIn("every card", warn["gpu-mode"][1])
-        self.assertNotIn("every cards", warn["gpu-mode"][1])
-        warn = forms.field_warnings({"model": "/m", "gpu": "0,1"}, None, 8080)
-        self.assertIn("2 cards", warn["gpu-mode"][1])
+
+class UrlAndPath(unittest.TestCase):
+    def test_url_host_brackets_ipv6_and_maps_wildcards(self):
+        self.assertEqual(forms.url_host("::1"), "[::1]")
+        self.assertEqual(forms.url_host("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(forms.url_host("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(forms.url_host("::"), "127.0.0.1")
+        self.assertEqual(forms.url_host(""), "127.0.0.1")
+        self.assertEqual(forms.url_host("[::1]"), "[::1]")
+
+    def test_basename_takes_both_separators(self):
+        self.assertEqual(forms.basename("/models/foo.basalt"), "foo.basalt")
+        self.assertEqual(forms.basename(r"C:\models\foo.basalt"), "foo.basalt")
+        self.assertEqual(forms.basename("foo.basalt"), "foo.basalt")
 
 
 class ApiClient(unittest.TestCase):

@@ -401,21 +401,29 @@ class PanelApp(Adw.Application):
     def _fill_models(self, keep) -> bool:
         names = [str(m["name"]) for m in self.models]
         self.model_sel.set_model(Gtk.StringList.new(names))
+        self.model_empty.set_visible(not names)
         if keep in names:
             self.model_sel.set_selected(names.index(keep))
         else:
             self.model_sel.set_selected(Gtk.INVALID_LIST_POSITION)   # nothing picked until the user picks
-        sel = self.model_sel.get_selected()
-        self._forget_btn.set_sensitive(isinstance(sel, int) and sel < len(names))
+        self._forget_sensitive()
         return False
+
+    def _forget_sensitive(self) -> None:
+        """The Forget button follows the dropdown's selection, and names what it would forget: the selection
+        is made on the overview, the button sits on the model page, so the label is what ties them together."""
+        sel = self.model_sel.get_selected()
+        has = isinstance(sel, int) and 0 <= sel < len(getattr(self, "models", []))
+        self._forget_btn.set_sensitive(has)
+        self._forget_btn.set_label(f"Forget {self.models[sel]['name']}" if has else "Forget selected")
 
     def _on_model_selected(self, sel, _param) -> None:
         i = sel.get_selected()
         if not getattr(self, "widgets", None) or not (0 <= i < len(getattr(self, "models", []))):
             return
-        self._forget_btn.set_sensitive(True)
+        self._forget_sensitive()
         self._apply_config(json.loads(json.dumps(self.models[i]["config"])))
-        self._model_timer = GLib.timeout_add(400, self._fetch_model_info)
+        self._model_changed()                      # the overview's name and chips read the newly selected pack
 
     def _register_model(self, _btn) -> None:
         name = self.reg_entry.get_text().strip()
@@ -517,6 +525,8 @@ class PanelApp(Adw.Application):
         self.model_sel.set_hexpand(True)
         self.model_sel.connect("notify::selected", self._on_model_selected)
         card.append(self.model_sel)
+        self.model_empty = self._label("none registered yet", "hint")
+        card.append(self.model_empty)
         self.ov_name = self._label("no model yet", "big")
         self.ov_name.set_wrap(True)
         self.ov_name.set_max_width_chars(34)
@@ -792,17 +802,17 @@ class PanelApp(Adw.Application):
         model = v.get("model", "").strip()
         host = v.get("host", "").strip() or "127.0.0.1"
         port = v.get("port", "").strip() or "8080"
-        self.sum_lab.set_text(f"model {model.rsplit('/', 1)[-1] if model else 'none'}   ·   "
+        self.sum_lab.set_text(f"model {forms.basename(model) if model else 'none'}   ·   "
                               f"gpu {v.get('gpu', '').strip() or 'default'}   ·   "
                               f"context {v.get('max-context', '').strip() or 'default 8192'} tokens   ·   "
-                              f"http://{host}:{port}/")
+                              f"http://{forms.url_host(host)}:{port}/")
         self._update_overview(v)
 
     def _update_overview(self, v: dict | None = None):
         v = v if v is not None else self._current_values()
         model = v.get("model", "").strip()
         info = self.model_info or {}
-        self.ov_name.set_text(info.get("name") or (model.rsplit("/", 1)[-1] if model else "no model yet"))
+        self.ov_name.set_text(info.get("name") or (forms.basename(model) if model else "no model yet"))
         self.ov_path.set_text(model or "\u2014")
         while (child := self.ov_chips.get_first_child()) is not None:
             self.ov_chips.remove(child)
@@ -820,7 +830,7 @@ class PanelApp(Adw.Application):
             f"{v.get('max-context', '').strip()} tokens" if v.get("max-context", "").strip() else "default 8192")
         self.ov_row_vals["max-running"].set_text(v.get("max-running", "").strip() or "the model's most")
         self.ov_row_vals["kv"].set_text(v.get("kv", "").strip() or "the model's")
-        self.ov_row_vals["host"].set_text(f"http://{v.get('host', '').strip() or '127.0.0.1'}:"
+        self.ov_row_vals["host"].set_text(f"http://{forms.url_host(v.get('host', '').strip() or '127.0.0.1')}:"
                                          f"{v.get('port', '').strip() or '8080'}/")
 
     def _chip(self, text: str, cls: str | None = None) -> Gtk.Widget:
@@ -854,6 +864,7 @@ class PanelApp(Adw.Application):
             self.model_info = None
             self._apply_placeholders()
             self._refresh_warnings()
+            self._update_summary()                 # a cleared path clears the overview's name and chips too
             return False
         self._thread(lambda: self._model_info_work(path))
         return False
@@ -912,8 +923,8 @@ class PanelApp(Adw.Application):
         name = self._profile_name(combo.get_active())
         self.del_btn.set_sensitive(bool(name))
         if not name:
-            self._apply_config(self.defaults if self.defaults else {"version": 2, "models": [{}]})
             self.saved_json = None
+            self._apply_config(self.defaults if self.defaults else {"version": 2, "models": [{}]})
             self.name_entry.set_text("")
             return
         self._thread(lambda: self._load_profile(name))
@@ -929,6 +940,7 @@ class PanelApp(Adw.Application):
     def _profile_loaded(self, name, cfg):
         self.name_entry.set_text(name)
         self._apply_config(cfg)
+        self._model_changed()                     # the model card, chips and warnings read the loaded pack
         self.saved_json = self._canonical_json(cfg)
         self._update_notes()
         self._say("ok", f"profile {name} loaded")
@@ -985,6 +997,9 @@ class PanelApp(Adw.Application):
 
     def _after_delete(self, name):
         self.name_entry.set_text("")
+        # the deleted profile is gone from the combo and must not stay in the form either: back to new settings
+        self.saved_json = None
+        self._apply_config(self.defaults if self.defaults else {"version": 2, "models": [{}]})
         self._say("ok", f"profile {name} deleted")
         self._refresh_profiles(select="")
 
@@ -1022,10 +1037,16 @@ class PanelApp(Adw.Application):
     def _import_done(self, path, r):
         self._apply_config(r["config"])
         self.saved_json = self._canonical_json(r["config"])
-        stem = Path(path).name.removesuffix(".json")
+        # the import is new settings: it must not stay tied to the profile that was selected, or a later Save
+        # would overwrite that profile with the imported config
+        stem = forms.basename(path).removesuffix(".json")
         safe = "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in stem)[:64]
-        if not self.name_entry.get_text().strip():
-            self.name_entry.set_text(safe)
+        self.rebuilding_profiles = True
+        self.prof_combo.set_active(0)
+        self.rebuilding_profiles = False
+        self.del_btn.set_sensitive(False)
+        self.name_entry.set_text(safe)
+        self._model_changed()
         self._update_notes()
         self._say("ok", "; ".join(r.get("notes") or ["the config loaded"]))
 
@@ -1081,42 +1102,57 @@ class PanelApp(Adw.Application):
         if r.get("moved"):
             self.panel_port = r["port"]
             self.api = Api(self.api.url.rsplit(":", 1)[0] + ":" + str(r["port"]))
+            self.port_entry.set_text(str(r["port"]))
             self._say("ok", f"the panel moves to port {r['port']}; the window follows it")
         else:
             self._say("ok", f"the panel already listens on {r['port']}")
 
     def _start(self, _btn):
         if self.busy:
-            return
+            return self._say("warn", "one action at a time: wait for the running one")
         cfg, errors = forms.build_config(self.base, self.fields, self._current_values())
         if errors:
             return self._say("err", "; ".join(errors))
         if not self.widgets["model"].get_text().strip():
             return self._say("err", "name the model file first")
         self.busy = True
+        self.start_btn.set_sensitive(False)
+        self.stop_btn.set_sensitive(False)
         name = self._profile_name(self.prof_combo.get_active()) or self.name_entry.get_text().strip()
         self._thread(lambda: self._start_work(cfg, name))
 
     def _start_work(self, cfg, name):
         try:
-            self.api.start(cfg, name)
+            r = self.api.start(cfg, name)
         except ApiError as e:
             GLib.idle_add(self._start_done, False, "; ".join(e.errors))
             return
-        GLib.idle_add(self._start_done, True, "")
+        GLib.idle_add(self._start_done, True, "", r)
 
-    def _start_done(self, ok, message):
+    def _start_done(self, ok, message, status=None):
         self.busy = False
         if ok:
+            # the panel resolved the form's relative paths into the run config: the form keeps what it runs,
+            # so a clean start does not read as changed settings
+            run = status.get("running_config") if isinstance(status, dict) else None
+            models = run.get("models") if isinstance(run, dict) else None
+            if isinstance(models, list) and models and isinstance(models[0], dict):
+                model = models[0].get("model")
+                if isinstance(model, str) and model:
+                    self.base = run
+                    self.widgets["model"].set_text(model)
             self._say("ok", "starting the server")
-            self._poll_tick()
         else:
             self._say("err", message)
+        self._apply_state(self.last_state or {"state": self.state_text})
+        self._poll_tick()
 
     def _stop(self, _btn):
         if self.busy:
-            return
+            return self._say("warn", "one action at a time: wait for the running one")
         self.busy = True
+        self.start_btn.set_sensitive(False)
+        self.stop_btn.set_sensitive(False)
         self._thread(lambda: self._stop_work())
 
     def _stop_work(self):
@@ -1131,6 +1167,7 @@ class PanelApp(Adw.Application):
         self.busy = False
         if message:
             self._say("err", message)
+        self._apply_state(self.last_state or {"state": self.state_text})
         self._poll_tick()
 
     # --- the poll -------------------------------------------------------------------
@@ -1140,8 +1177,11 @@ class PanelApp(Adw.Application):
     def _bootstrap_work(self):
         try:
             self.fields = self.api.fields()
+            defaults_error = ""
             try:
-                self.defaults = self.api.defaults().get("config")
+                d = self.api.defaults()
+                self.defaults = d.get("config")
+                defaults_error = str(d.get("error") or "")
             except ApiError:
                 self.defaults = None
             try:
@@ -1151,14 +1191,16 @@ class PanelApp(Adw.Application):
         except ApiError as e:
             GLib.idle_add(self._say, "err", str(e))
             return
-        GLib.idle_add(self._bootstrap_done)
+        GLib.idle_add(self._bootstrap_done, defaults_error)
 
-    def _bootstrap_done(self):
+    def _bootstrap_done(self, defaults_error=""):
         self._fill_form()
         self._apply_config(self.defaults if self.defaults else {"version": 2, "models": [{}]})
         self.saved_json = None
         self._refresh_profiles(select="")
         self._model_changed()                     # the overview's model card reads the pack the way a typed path does
+        if defaults_error:
+            self._say("warn", f"the defaults file could not be read: {defaults_error}; the form opens empty")
         self._poll_tick()
         return False
 
@@ -1177,7 +1219,11 @@ class PanelApp(Adw.Application):
             return
         lines = []
         try:
-            lines = self.api.logs(self.log_cursor).get("lines", [])   # always: the overview's activity card reads them
+            r = self.api.logs(self.log_cursor)       # always: the overview's activity card reads them
+            lines = r.get("lines", [])
+            # the cursor moves here, before the next poll may start: a poll whose lines are still on their way
+            # to the view cannot fetch them a second time and append them twice
+            self.log_cursor = max(self.log_cursor, int(r.get("last") or 0))
         except ApiError:
             pass
         self.polling = False
@@ -1201,7 +1247,9 @@ class PanelApp(Adw.Application):
         if state in ("ready", "failed", "offline", "loading"):
             self.ov_state.add_css_class(state)
         percent = (st.get("load") or {}).get("percent")
-        if state == "loading" and isinstance(percent, (int, float)):
+        loading_pct = state == "loading" and isinstance(percent, (int, float))
+        self.pct_lab.set_visible(loading_pct)
+        if loading_pct:
             self.pct_lab.set_text(f"{round(percent)}%")
             text = f"loading the model: {round(percent)}%"
         else:
@@ -1225,8 +1273,14 @@ class PanelApp(Adw.Application):
             meta.append(str(st["error"]))
         self.meta_lab.set_text("   ·   ".join(meta))
         running = state in ("starting", "loading", "ready", "stopping")
-        self.start_btn.set_sensitive(not running and not self.busy)
+        # an offline panel has nothing to start: the Start button waits for the panel to answer again
+        self.start_btn.set_sensitive(not running and not self.busy and state != "offline")
+        self.start_btn.set_label("Start again" if state == "failed" else "Start Basalt")
         self.stop_btn.set_sensitive(state in ("starting", "loading", "ready") and not self.busy)
+        cp = st.get("controller_port")
+        if cp and self.port_entry.get_text().strip() != str(cp) \
+                and not (self.port_entry.get_state_flags() & Gtk.StateFlags.FOCUSED):
+            self.port_entry.set_text(str(cp))
         warning = st.get("port_warning") or ""
         self.warn_box.set_visible(bool(warning) and not self.port_warn_dismissed)
         if warning:
@@ -1234,7 +1288,6 @@ class PanelApp(Adw.Application):
         self.running_json = json.dumps(st["running_config"], sort_keys=True) if st.get("running_config") else None
         self._update_notes()
         if lines:
-            self.log_cursor = max(self.log_cursor, max((x.get("id", 0) for x in lines), default=0))
             self._append_log(lines)
         return False
 

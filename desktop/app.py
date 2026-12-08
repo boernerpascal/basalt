@@ -1134,7 +1134,8 @@ class PanelApp(Adw.Application):
         if ok:
             # the panel resolved the form's relative paths into the run config: the form keeps what it runs,
             # so a clean start does not read as changed settings
-            run = status.get("running_config") if isinstance(status, dict) else None
+            inner = status.get("status") if isinstance(status, dict) else None
+            run = inner.get("running_config") if isinstance(inner, dict) else None
             models = run.get("models") if isinstance(run, dict) else None
             if isinstance(models, list) and models and isinstance(models[0], dict):
                 model = models[0].get("model")

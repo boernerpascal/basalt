@@ -59,20 +59,21 @@ The server listens on 127.0.0.1. Every setting: [configuration](docs/configurati
 
 ## Control panel
 
-A page and a window that configure a model pack and start and stop the server, before the server runs and while
-it runs: point at a `.basalt` pack or pick one of the registered names, edit the documented settings with
-Basalt's own parser as the validator, keep named profiles, import and export version 2 config files, and watch
-the managed server's state and log. The panel starts `bin/basalt serve` itself, stops only what it started,
-refuses a config Basalt would refuse, and listens on this PC only.
+A page, a window and a terminal that configure a model pack and start and stop the server, before the server
+runs and while it runs: point at a `.basalt` pack or pick one of the registered names, edit the documented
+settings with Basalt's own parser as the validator, keep named profiles, import and export version 2 config
+files, and watch the managed server's state and log. The panel starts `bin/basalt serve` itself, stops only
+what it started, refuses a config Basalt would refuse, and listens on this PC only.
 
 ```sh
 bin/basalt controller                    # the page: http://127.0.0.1:8080
 python3 -m desktop                       # the same panel in a GTK window (Linux)
+python3 -m desktop --tui                 # the same panel in the terminal
 ```
 
-The page needs only a browser; the window needs the system Python's GTK 4 and libadwaita (PyGObject), and the
-panel runs on Python 3.12 or newer. Full guide, including the system-menu entries:
-[controller](docs/controller.md).
+The page needs only a browser; the window needs the system Python's GTK 4 and libadwaita (PyGObject); the
+terminal needs Python's curses module; and the panel runs on Python 3.12 or newer. Full guide, including the
+system-menu entries: [controller](docs/controller.md).
 
 <p align="center"><img src="docs/img/controller-overview.png" alt="The Basalt controller window" width="760"></p>
 

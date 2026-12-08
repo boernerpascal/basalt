@@ -79,10 +79,29 @@ A second entry, **BasaltWeb**, opens the browser view instead of the window: `Ex
 carries too, so the installed web app wears it). Attached, it opens the running panel and leaves it alone;
 started, the terminal stays open and its Ctrl+C ends the panel.
 
-What the two ask of the system: the panel runs on Python 3.12 or newer (Ubuntu 24.04 and newer ship it; on an
-older system the panel says so in one line, and the window shows what the panel said), and the window needs
-PyGObject with GTK 4 and libadwaita (`python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1` on Ubuntu). The web page
-needs only a browser.
+## The terminal
+
+`python3 -m desktop --tui` runs the same controller in the terminal, over the same loopback API, with no browser
+and no window toolkit: the panel's own field definitions build the form, the six pages are the same six (Overview,
+Model, Generation, Server, Advanced, Logs), and the contract is the window's -- it attaches to a panel that
+already runs on this PC, or starts one as its daemon, and quitting the terminal leaves the panel and the server
+it started on. `--port N` names the address to look for or start, as it does for the window.
+
+The screen carries the state, the page navigation, the banners, the summary strip with its note, and one line of
+keys per page; `?` lists them all. In short: Tab and 1-6 move between pages, Up/Down move over the rows, Enter
+edits a field or picks from a list, Left/Right cycle a select's options, p/s/d pick, save and delete a profile,
+i/o import and export a config file, M/R/F pick, register and forget a registered model, g/X start and stop the
+server, m moves the panel's port and w names the endpoint. Esc closes, cancels or clears. The log page follows
+the server's output like a terminal until it is scrolled back; f follows again. A terminal without colour keeps
+the structure, leaning on bold and reverse.
+
+The terminal needs Python's curses module, which Linux and macOS ship and Windows gets from `windows-curses`;
+without it the launcher says so and points at `--web`. It asks for a terminal of at least 40x12.
+
+What the three ask of the system: the panel runs on Python 3.12 or newer (Ubuntu 24.04 and newer ship it; on an
+older system the panel says so in one line, and the window shows what the panel said), the window needs PyGObject
+with GTK 4 and libadwaita (`python3-gi`, `gir1.2-gtk-4.0`, `gir1.2-adw-1` on Ubuntu), and the terminal needs
+Python's curses module. The web page needs only a browser.
 
 ## Profiles and config files
 

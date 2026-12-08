@@ -1,12 +1,12 @@
-"""The Basalt control panel's native window and web launcher: python3 -m desktop [--port N] [--web]
-[--screenshot=PATH].
+"""The Basalt control panel's native window, terminal and web launcher: python3 -m desktop [--port N]
+[--web] [--tui] [--screenshot=PATH].
 
 The window attaches to a panel that already runs on this PC, or starts one (bin/basalt controller); --web opens
-the same panel in the browser instead of in a window. A panel this launcher starts is a daemon: it outlives the
-window, keeps the server it started, and ends by itself once that server is stopped and nothing asks for its
-state for a while -- so a later window finds it through the address it leaves in the data dir and attaches
-instead of starting a second one beside it. GTK 4 and libadwaita come from the system Python (PyGObject), the
-panel's API from serve/controller.py over loopback.
+the same panel in the browser and --tui runs it in the terminal, instead of in a window. A panel this launcher
+starts is a daemon: it outlives the window, keeps the server it started, and ends by itself once that server is
+stopped and nothing asks for its state for a while -- so a later window finds it through the address it leaves in
+the data dir and attaches instead of starting a second one beside it. GTK 4 and libadwaita come from the system
+Python (PyGObject), the panel's API from serve/controller.py over loopback.
 """
 from __future__ import annotations
 
@@ -118,10 +118,12 @@ def main():
         pass
 
     ap = argparse.ArgumentParser(prog="python3 -m desktop", allow_abbrev=False,
-                                 description="the Basalt control panel in a window, or in the browser")
+                                 description="the Basalt control panel in a window, in the terminal, or in the "
+                                             "browser")
     ap.add_argument("--port", type=int, default=8080, metavar="N",
                     help="the address to look for or start (default 8080)")
     ap.add_argument("--web", action="store_true", help="open the panel in the browser instead of a window")
+    ap.add_argument("--tui", action="store_true", help="run the panel in the terminal instead of a window")
     ap.add_argument("--size", default="880x640", metavar="WxH",
                     help="the window's first size (the window is freely resizable after startup)")
     ap.add_argument("--screenshot", metavar="PATH", help="capture the window to PATH and quit (diagnostic)")
@@ -151,6 +153,16 @@ def main():
             print(f"[controller] the panel keeps running on {url}; open it again any time, and stop the server "
                   "only from its Start/Stop buttons", flush=True)
             return 0                       # the panel is a daemon now: leaving here must not end it, nor its server
+        if a.tui:
+            if not sys.stdin.isatty():
+                raise SystemExit("the terminal UI needs a terminal; use --web for the browser instead")
+            try:
+                import curses  # noqa: F401  the terminal UI's one dependency beyond the API client
+                from .api import Api
+                from .tui import run as run_tui
+            except ImportError as e:
+                raise SystemExit(f"the terminal UI needs curses ({e}); use --web for the browser instead") from None
+            return run_tui(Api(url), chosen)
         try:
             from .api import Api
             from .app import PanelApp

@@ -278,7 +278,6 @@ class Tui:
         self._label_w_of_page = 0                # the label column the last render used, for a hint's indent
         self._hint_stop: int | None = None       # the focus stop the last render put a hint under
         self._hint_rows = 0                      # and how many rows that hint took
-        self._win = (0, 0)                       # the last render's window: its top row and its rows
         self.lock = threading.Lock()
         self.inbox: queue.Queue = queue.Queue()
         self._stop = threading.Event()
@@ -1933,7 +1932,6 @@ class Tui:
         if below:
             window = window + [self._marker(w, f"{MARKS['down']} {total - top - room}"
                                               f" more{MARKS['sep']}PgDn")]
-        self._win = (top, room)
         return window
 
     @staticmethod

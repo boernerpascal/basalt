@@ -133,7 +133,6 @@ STYLES: dict[str, tuple] = {
     "mark": ("ember", None, True),          # --ember: the brand's mark
     "focus": ("accent", None, True),        # the gutter's bar beside the selected row
     "label": ("fg2", None, False),          # a field's label
-    "sel": ("fg", "raised", False),         # the selected row: Basalt's selection is a background
     "surf": ("fg2", "surface", False),      # the strips and the chips, on the surface
     "surf-dim": ("fg3", "surface", False),
     "pill": ("fg2", "surface", False),      # the header's state pill
@@ -155,8 +154,6 @@ STYLES: dict[str, tuple] = {
     "danger": ("garnet", None, False),      # and its .ctl-btn.danger
     "button-off": ("fg3", None, False),
     "input": ("fg", "surface", False),      # the open text edit, on the surface
-    "bar": ("accent", None, False),         # a progress bar's filled part
-    "bar-off": ("line", None, False),       # and its empty part
 }
 # The selected row keeps every segment's own colour and takes the fill behind it, as the page's selected
 # row does (.mon-row[aria-selected]); so each style a row can wear has a variant on that fill.
@@ -1105,16 +1102,21 @@ class Tui:
         if right and used + gap + self._wide(right) <= w - 1:
             segs = segs + [(" " * (w - 1 - used - self._wide(right)), "text")] + list(right)
         elif used > w:
-            cut: list = []
-            room = w
-            for text, style in segs:
-                if room <= 0:
-                    break
-                take = text[:room]
-                cut.append((take, style))
-                room -= len(take)
-            segs = cut
+            segs = self._clip(w, segs)
         return segs or [("", "text")]
+
+    @staticmethod
+    def _clip(w: int, segs: list) -> list:
+        """A row's segments cut to `w` cells, so nothing a row is given can reach past the screen."""
+        cut: list = []
+        room = w
+        for text, style in segs:
+            if room <= 0:
+                break
+            take = text[:room]
+            cut.append((take, style))
+            room -= len(take)
+        return cut
 
     def _groups(self, w: int, left: list, groups: list, gap: int = 3, priority: list | None = None) -> list:
         """One row: `left` from the gutter, then the groups pushed against the right edge in the order
@@ -1139,7 +1141,7 @@ class Tui:
             if n:
                 segs.append((" " * gap, "text"))
             segs.extend(groups[i])
-        return segs
+        return self._clip(w - 1, segs) if self._wide(segs) > w - 1 else segs
 
     def _indented(self, text: str, style: str, indent: int = 0) -> list:
         """A row of one run of words, at the screen's gutter and an optional indent."""
@@ -1157,7 +1159,7 @@ class Tui:
     def _header_line(self, w: int) -> list:
         """The header: Basalt's brand, the crumb to this page, and at the edge the state pill, the
         endpoint it serves and the panel's own port."""
-        left = [(" ", "text"), (MARKS["mark"], "mark"), (" ", "text"), ("Basalt", "title"),
+        left = [(" " * self.GUT, "text"), (MARKS["mark"], "mark"), (" ", "text"), ("Basalt", "title"),
                 (" / ", "rule"), ("Controller", "head")]
         state = self.state.get("state", "stopped")
         groups = [self._state_pill(w, state)]
@@ -1192,13 +1194,13 @@ class Tui:
             items.append([(MARKS["bar"] if current else " ", "focus" if current else "text"),
                           (str(i), "dim"), (f" {PAGE_TITLES[page]}", "accent" if current else "head")])
         lines: list = []
-        row: list = [(" ", "text")]
+        row: list = [(" " * self.GUT, "text")]
         width = self._wide(row)
         for n, item in enumerate(items):
             need = self._wide(item) + (len(gap) if n else 0)
             if n and width + need > w - self.RULE_GAP:
                 lines.append(row)
-                row, width = [(" ", "text")], 1
+                row, width = [(" " * self.GUT, "text")], self.GUT
             if n:
                 row.append((gap, "text"))
             row.extend(item)
@@ -1225,7 +1227,7 @@ class Tui:
         marks = {"ok": "ok", "warn": "warn", "err": "err"}
         mark = MARKS[marks.get(kind, "dot")]
         style = {"ok": "banner-ok", "warn": "banner-warn", "err": "banner-err"}.get(kind, "banner")
-        left = [(" ", "text"), (mark, style), (" ", style), (text, style)]
+        left = [(" " * self.GUT, "text"), (mark, style), (" ", style), (text, style)]
         return self._row(w, left, [("Esc clears", "surf-dim")])
 
     # --- the bottom: Basalt's launch strip, and the keys ----------------------------------
@@ -1253,7 +1255,7 @@ class Tui:
         # the room the summary has, with the note's own taken out of it when the screen has room for both
         spare = w - 1 - self.GUT - 2 - self._wide(buttons)
         budget = max(20, spare - (len(note) + 2 if note else 0))
-        left = [(" ", "text")] + self._fit_groups(budget, self.summary_groups(), [5, 4, 3, 2], sep)
+        left = [(" " * self.GUT, "text")] + self._fit_groups(budget, self.summary_groups(), [5, 4, 3, 2], sep)
         strip = self._groups(w, left + ([("  ", "text"), (note, "strip-note")] if note else []),
                              [buttons], gap=2)
         if note and self._wide(strip) > w - 1:
@@ -1283,7 +1285,7 @@ class Tui:
         """The bottom line: the keys the screen answers to, always -- a field's own words sit under the
         field, where the page puts them, so the keys never give up their place."""
         keys = PAGE_KEYS.get(self.page, [])
-        return self._row(w, [(" ", "text")] + self._fit_groups(
+        return self._row(w, [(" " * self.GUT, "text")] + self._fit_groups(
             w - self.GUT - 1, [[(text, "dim")] for text, _ in keys], [rank for _text, rank in keys], "  "))
 
     def _input_field(self, w: int) -> tuple:
@@ -1304,7 +1306,7 @@ class Tui:
         im = self.input_mode or {}
         title = str(im.get("title", ""))
         shown, _caret, room = self._input_field(w)
-        return [(" ", "text"), (title, "dim"), ("  ", "text"), (MARKS["bar"], "focus"),
+        return [(" " * self.GUT, "text"), (title, "dim"), ("  ", "text"), (MARKS["bar"], "focus"),
                 (shown + " " * max(0, room - len(shown)), "input")]
 
     def input_cursor(self, w: int, h: int):
@@ -1316,7 +1318,7 @@ class Tui:
         title = str(self.input_mode.get("title", ""))
         _shown, caret, _room = self._input_field(w)
         y = max(0, h - len(self._bottom_lines(w)))
-        return max(0, min(w - 2, 1 + len(title) + 2 + 1 + caret)), y
+        return max(0, min(w - 2, self.GUT + len(title) + 2 + 1 + caret)), y
 
     # --- the content of each page ----------------------------------------------------------
     def _content_lines(self, w: int, h: int) -> list:
@@ -1328,7 +1330,7 @@ class Tui:
 
     def _page_head(self, w: int, title: str, sub: str) -> list:
         """A page's heading and its own words beside it, as the page's .page-head does."""
-        return self._row(w, [(" ", "text"), (title, "title"), ("   ", "text"), (sub, "dim")])
+        return self._row(w, [(" " * self.GUT, "text"), (title, "title"), ("   ", "text"), (sub, "dim")])
 
     def _card_sub(self, text: str) -> list:
         """A card's own words under its heading, folded to the column it stands in."""
@@ -1341,7 +1343,8 @@ class Tui:
         style = "head" if micro else "card"
         if micro:
             text = text.upper()
-        return self._row(w, [(" ", "text"), (text, style)], [(note, "dim")] if note else None)
+        return self._row(w, [(" " * self.GUT, "text"), (text, style)],
+                         [(note, "dim")] if note else None)
 
     def _blank(self) -> list:
         return []
@@ -1366,11 +1369,11 @@ class Tui:
             selection behind the row when the focus stands on it."""
             label = cell(i)[0]
             focused = self._focused(i)
-            segs = [(MARKS["bar"] if focused else " ", "focus" if focused else "text"),
+            segs = [(" " * self.GUT, "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
                     (f"{label}:", "sel::dim" if focused else "dim"), ("  ", "text"),
                     (value, "sel::text" if focused else "text")]
-            return self._row(self._col_w, segs, fill=self.GUT + 1 + len(label) + 2 + len(value) + 1
-                             if focused else 0)
+            return self._row(self._col_w, segs,
+                             fill=self.GUT + 2 + len(label) + 2 + len(value) + 1 if focused else 0)
 
         def keys(*words):
             """The card's own actions, where the page puts its buttons: the keys that act on it."""
@@ -1380,9 +1383,8 @@ class Tui:
         profile = [self._section(self._col_w, "Profile")] + self._card_sub(
             "Which config this page edits, and where it is kept.") + [
                    named(0, cell(0)[1]),
-                   self._row(self._col_w, [(MARKS["bar"] if False else " ", "text"),
-                                           ("Name:", "dim"), ("  ", "text"),
-                                           (self.name_entry or MARKS["dash"], "text")]),
+                   self._row(self._col_w, [(" " * self.GUT, "text"), (" ", "text"), ("Name:", "dim"),
+                                           ("  ", "text"), (self.name_entry or MARKS["dash"], "text")]),
                    keys("p pick", "s save", "d delete", "i import", "o export")]
 
         # the pack, in the page's own words
@@ -1554,9 +1556,9 @@ class Tui:
                 name = str(model.get("name", ""))
                 mark = MARKS["bar"] if name == self.model_sel else " "
                 chosen = name == self.model_sel
-                segs = [(" ", "text"), (mark, "focus" if chosen else "text"), (" ", "text"),
+                segs = [(" " * self.GUT, "text"), (mark, "focus" if chosen else "text"), (" ", "text"),
                         (name, "sel::text" if chosen else "text")]
-                built.append(self._row(w, segs, fill=self.GUT + 3 + len(name) + self.FILL_ROOM
+                built.append(self._row(w, segs, fill=self.GUT + 2 + len(name) + self.FILL_ROOM
                                        if chosen else 0))
             built.append(self._row(w, self._indented(
                 f" {MARKS['sep']} ".join(("M pick", "R register", "F forget")), "dim", 1)))
@@ -1584,11 +1586,11 @@ class Tui:
         label_style = warning[0] if warning else "label"
         if focused and f"sel::{label_style}" in STYLES:
             label_style = f"sel::{label_style}"
-        value_room = max(0, width - 2 - label_w - 1)
+        value_room = max(0, width - self.GUT - 1 - label_w - 1)
         # the selection is a block of one shape on the page: the gutter, the bar, the label column and the
         # value column's far edge, so the fills down a column all have the same edge
-        fill = (2 + label_w + 1 + value_room + self.FILL_ROOM) if focused else 0
-        segs = [(" ", "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
+        fill = (self.GUT + 1 + label_w + 1 + value_room + self.FILL_ROOM) if focused else 0
+        segs = [(" " * self.GUT, "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
                 (label[:label_w], label_style),
                 (" " * max(1, label_w - len(label) + 1), "text"),
                 (shown[:value_room], value_style)]
@@ -1704,7 +1706,7 @@ class Tui:
 
     @staticmethod
     def _marker(w: int, text: str) -> list:
-        return [(" ", "text"), (text, "dim")]
+        return [(" " * Tui.GUT, "text"), (text, "dim")]
 
     # --- the overlays: Basalt's menu, its yes/no, and the help ------------------------------
     def _draw_overlay(self, lines: list, w: int, h: int) -> None:

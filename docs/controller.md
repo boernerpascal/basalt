@@ -105,8 +105,10 @@ alone, since a warning and the state say themselves in words.
 
 Nothing runs off the edge of the screen, and nothing important gives up its place to fit: a launch note too long
 to sit beside the summary takes a row of its own rather than costing the summary a group, a field's hint folds
-under the field, a log line folds rather than losing its ending, and a picker on a short screen keeps the keys
-it acts on and shows fewer of its rows.
+under the field, a log line and a banner's message fold rather than losing their ending, and a picker on a short
+screen keeps the keys it acts on and shows fewer of its rows. The screen is measured in cells rather than in
+characters, so a model path or an alias in any script fits, and the caret stands on the character it is beside.
+A page that fits keeps every row of it, markers included only for a row really left out of sight.
 
 The terminal needs Python's curses module, which Linux and macOS ship and Windows gets from `windows-curses`;
 without it the launcher says so and points at `--web`. It asks for a terminal of at least 40x12.

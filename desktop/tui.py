@@ -30,6 +30,7 @@ import queue
 import re
 import threading
 import time
+import unicodedata
 
 from . import forms
 from .api import Api, ApiError
@@ -176,6 +177,65 @@ STATE_PILL = {"ready": ("pill-ok", "ok"), "failed": ("pill-err", "err"), "offlin
               "stopping": ("pill-warn", "warn")}
 STATE_STYLE = {"ready": "ok", "failed": "err", "offline": "err", "loading": "warn", "starting": "warn",
                "stopping": "warn"}
+
+# --- measuring: what a terminal's grid counts -------------------------------------------------
+#
+# A terminal's grid counts cells, and a cell is not always a character: a combining mark takes none,
+# a character East Asian Wide or Fullwidth takes two. Every width below is measured in cells, so a
+# model path or an alias in any script lays out and a caret lands on the character it stands on.
+def _cell_of(ch: str) -> int:
+    """How many cells one character takes: none for a combining mark, two for a wide one, one for
+    the rest -- which is what a terminal's own grid does with it."""
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _cells(text: str) -> int:
+    """How many cells `text` takes on the screen. Nearly everything the form holds is ASCII and takes
+    one cell a character, which is checked first and costs nothing; the rest are measured."""
+    if text.isascii():
+        return len(text)
+    return sum(_cell_of(ch) for ch in text)
+
+
+def _cut(text: str, room: int) -> str:
+    """As much of `text` as fits in `room` cells. The characters are cut whole: a wide one that would
+    not fit is left out rather than halved into a box the font cannot draw."""
+    if room <= 0:
+        return ""
+    if text.isascii():
+        return text[:room]
+    used, out = 0, []
+    for ch in text:
+        want = _cell_of(ch)
+        if used + want > room:
+            break
+        out.append(ch)
+        used += want
+    return "".join(out)
+
+
+def _edit_window(text: str, index: int, room: int) -> tuple:
+    """(the words an edit of `room` cells shows, the caret's cell inside them). The character at
+    `index` stays inside the window and is kept at its last column when the text is longer than the
+    window, as an input's does; and the caret is counted in cells, so the character under it is the
+    one the caret stands on however wide it is."""
+    at = _cells(text[:index])
+    start = 0
+    if at > room - 1:
+        want = at - (room - 1)
+        used = 0
+        for i, ch in enumerate(text):
+            if used >= want:
+                start = i
+                break
+            used += _cell_of(ch)
+        else:
+            start = len(text)
+    shown = text[start:]
+    return _cut(shown, room), _cells(shown[:max(0, index - start)])
+
 
 class Tui:
     """The terminal UI's model: one config object the form edits, the panel's state behind it, the keys that
@@ -491,7 +551,10 @@ class Tui:
 
     # --- profiles ---------------------------------------------------------------------
     def _pick_profile(self) -> None:
-        items = [""] + [str(p["name"]) for p in self.profiles]
+        # an answer the panel did not shape as a named profile is left out of the list rather than
+        # ending the terminal: a picker offers what it can name
+        items = [""] + [str(p["name"]) for p in self.profiles
+                        if isinstance(p, dict) and str(p.get("name") or "")]
         self._picker("profiles", items, self._load_profile_choice,
                      allow_delete=True)
 
@@ -521,6 +584,9 @@ class Tui:
         self._post(lambda: self._profile_loaded(name, cfg))
 
     def _profile_loaded(self, name: str, cfg) -> None:
+        if not isinstance(cfg, dict):
+            # the panel answered with something that is not a config: say so rather than hand it to the form
+            return self._say("err", f"profile {name} did not answer with a config")
         self.profile_sel = name
         self.name_entry = name
         self._apply_config(cfg)
@@ -586,7 +652,10 @@ class Tui:
     def _pick_model(self) -> None:
         if not self.models:
             return self._say("err", "none registered yet: register the current settings with R")
-        self._picker("registered models", [str(m["name"]) for m in self.models], self._load_model_choice)
+        names = [str(m["name"]) for m in self.models if isinstance(m, dict) and str(m.get("name") or "")]
+        if not names:
+            return self._say("err", "none of the registered models could be named: check the controller")
+        self._picker("registered models", names, self._load_model_choice)
 
     def _load_model_choice(self, i: int) -> None:
         items = self.overlay_items()
@@ -1092,6 +1161,7 @@ class Tui:
     FIELD_COLS = 116                     # and the settings' fields two across
     LABEL_MIN, LABEL_MAX = 14, 30        # the label column's bounds on a settings page
     FILL_ROOM = 2                        # a selected row's fill reaches a little past its value
+    PAGE_MIN = 3                         # the rows a page keeps whatever the banners ask of it
     BAR_CELLS = 10                       # the state pill's loading bar, as the page's .pbar
     RULE_GAP = 1                         # the cells a rule keeps before the screen's edge
 
@@ -1101,14 +1171,20 @@ class Tui:
         if w < 40 or h < 12:
             return [[("the terminal is too small: the panel needs at least 40x12", "err")]]
         head = self._header_lines(w)
-        banners = self._banner_lines(w)
         bottom = self._bottom_lines(w)
+        # the banners take the rows the page and the strip leave them, and the page keeps PAGE_MIN of them:
+        # a message longer than the screen can spare says how much of it is out of sight, and Esc gives the
+        # page its rows back rather than costing the strip its place
+        banners = self._banner_lines(w, max(1, h - len(head) - len(bottom) - self.PAGE_MIN))
         self._content_h = max(1, h - len(head) - len(banners) - len(bottom))
         # one layout: the page scrolls under its own focus while it is laid out, so there is no second
         # pass to make and nothing here depends on the render before it
         content = self._content_lines(w, self._content_h)
-        # the content is padded to the room it was given, so the footer never moves: a short page leaves
-        # its air above the strip, where the page's own cards leave theirs
+        # the content is cut to the room it was given and padded to it, so the footer never moves: a page
+        # longer than the screen has its rows out of sight with a marker saying so, and a short one leaves
+        # its air above the strip, where the page's own cards leave theirs. Esc clears a banner and gives
+        # the page its rows back.
+        content = content[:self._content_h]
         content += [[]] * (self._content_h - len(content))
         lines = head + banners + content + bottom
         if self.overlay is not None:
@@ -1121,12 +1197,13 @@ class Tui:
     @staticmethod
     def _wide(segs: list) -> int:
         """How many cells a row's segments take."""
-        return sum(len(text) for text, _ in segs)
+        return sum(_cells(text) for text, _ in segs)
 
     @staticmethod
     def _filled(segs: list, width: int) -> list:
         """The selected row: Basalt's selection is a background, not a new colour, so the row keeps its
-        own text colours, takes basalt-800 behind it, and is padded to `width` so the fill has an edge."""
+        own text colours, takes basalt-800 behind it, and is padded to `width` cells so the fill has an
+        edge."""
         out = [(text, f"sel::{style}" if f"sel::{style}" in STYLES else style) for text, style in segs]
         room = width - Tui._wide(out)
         if room > 0:
@@ -1153,9 +1230,9 @@ class Tui:
         for text, style in segs:
             if room <= 0:
                 break
-            take = text[:room]
+            take = _cut(text, room)
             cut.append((take, style))
-            room -= len(take)
+            room -= _cells(take)
         return cut
 
     def _groups(self, w: int, left: list, groups: list, gap: int = 3, priority: list | None = None) -> list:
@@ -1169,7 +1246,8 @@ class Tui:
         def fits(kept: list) -> bool:
             return sum(self._wide(groups[i]) for i in kept) + gap * max(0, len(kept) - 1) <= room
 
-        for i in (sorted(priority) if priority else list(range(len(groups) - 1, -1, -1))):
+        for i in (sorted(range(len(groups)), key=lambda i: priority[i]) if priority
+                  else list(range(len(groups) - 1, -1, -1))):
             if fits(keep) or i not in keep:
                 break
             keep = [k for k in keep if k != i]
@@ -1206,7 +1284,9 @@ class Tui:
                 (" / ", "rule"), ("Controller", "head")]
         state = self.state.get("state", "stopped")
         groups = [self._state_pill(w, state)]
-        if self.state.get("endpoint") and state in ("loading", "ready"):
+        # the endpoint is a where-it-is-now cue, and the panel is the one that decides when a server has one:
+        # it provides it for a server that is or is becoming up, and the port is in the pill beside it
+        if self.state.get("endpoint"):
             groups.append([(str(self.state["endpoint"]).rstrip("/"), "surf-dim")])
         groups.append([("panel ", "surf-dim"), (str(self.panel_port), "surf")])
         return self._groups(w, left, groups, priority=[3, 1, 2])
@@ -1255,23 +1335,64 @@ class Tui:
         return lines
 
     # --- the banners: what the panel and Basalt answered ----------------------------------
-    def _banner_lines(self, w: int) -> list:
+    def _banner_lines(self, w: int, budget: int) -> list:
         """Above every page: the port warning and the last thing the panel or Basalt said, each as one of
-        the page's banners -- its mark, its words, and the key that clears it."""
-        lines: list = []
+        the page's banners -- its mark, its words, and the key that clears it. A banner's words fold rather
+        than being cut, and `budget` is the rows the screen has to spare for them: the rows are shared out,
+        so neither banner pushes the other off, and a message longer than its share says how much of it is
+        out of sight rather than hiding that it has any."""
+        messages: list = []
         if self.port_warning and not self.port_warn_dismissed:
-            lines.append(self._banner_line(w, "warn", self.port_warning))
+            messages.append(("warn", self.port_warning))
         kind, text = self.message if self.message else ("", "")
         if text:
-            lines.append(self._banner_line(w, kind, text))
+            messages.append((kind, text))
+        if not messages:
+            return []
+        room = max(1, w - self.GUT - 3 - _cells("Esc clears"))     # one banner row's words
+        needs = [len(self._words(text, room)) for _kind, text in messages]
+        # the rows go to the newest message first: it is the one that happened last and the one the screen
+        # must not lose, and an older one takes what is left rather than costing the newer its words
+        left = max(1, budget)
+        takes = [0] * len(messages)
+        for n in sorted(range(len(messages)), key=lambda n: n != len(messages) - 1):
+            takes[n] = min(needs[n], left)
+            left -= takes[n]
+        lines: list = []
+        for n, (kind, text) in enumerate(messages):
+            if takes[n] > 0:
+                lines += self._banner_line(w, kind, text, takes[n], needs[n] - takes[n])
         return lines
 
-    def _banner_line(self, w: int, kind: str, text: str) -> list:
+    def _banner_line(self, w: int, kind: str, text: str, take: int, more: int) -> list:
+        """One of the page's banners, folded to `take` rows of its message: its mark, its words, and the key
+        that clears it. The page breaks a banner's words rather than clipping them (`word-break:
+        break-word`), so the message is read to its end at any width; `more` is the rows it could not show,
+        said in words as the page says them, and a mark is never left to carry the meaning alone."""
         marks = {"ok": "ok", "warn": "warn", "err": "err"}
         mark = MARKS[marks.get(kind, "dot")]
         style = {"ok": "banner-ok", "warn": "banner-warn", "err": "banner-err"}.get(kind, "banner")
-        left = [(" " * self.GUT, "text"), (mark, style), (" ", style), (text, style)]
-        return self._row(w, left, [("Esc clears", "surf-dim")])
+        hint = "Esc clears"
+        # the gutter, the mark and its space, the words, and the key that clears it: every row of a folded
+        # message is the same width, so the banner is one block however many rows the message takes
+        room = max(1, w - self.GUT - 3 - _cells(hint))
+        tail = f"{MARKS['sep']} {more} more" if more > 0 else ""
+        body = (self._words(text, room) or [""])[:max(1, take)]
+        out = []
+        for i, line in enumerate(body):
+            last = i == len(body) - 1
+            shown = _cut(line, max(1, room - (_cells(tail) + 1 if last and tail else 0)))
+            segs = [(" " * self.GUT, "text"), (mark, style), (" ", style),
+                    (shown + " " * max(0, room - _cells(shown) - (_cells(tail) + 1 if last and tail else 0)),
+                     style)]
+            if last:
+                if tail:
+                    segs += [(f" {tail}", style)]
+                segs += [(" ", "text"), (hint, "surf-dim")]
+            else:
+                segs.append((" " * (_cells(hint) + 1), style))
+            out.append(self._row(w, segs, fill=self.GUT + _cells(mark) + room + _cells(hint) + 3))
+        return out
 
     # --- the bottom: Basalt's launch strip, and the keys ----------------------------------
     def _bottom_lines(self, w: int) -> list:
@@ -1348,24 +1469,25 @@ class Tui:
         """(the open edit's own rows, the caret's column on the screen). The question stands beside the
         field when the row has room for both and above it when it does not, so the field always keeps the
         width it needs to be typed in; and a caret past the field's own width takes the words with it, as
-        an input's does, so the character being edited is the one under the caret however long they are."""
+        an input's does, so the character being edited is the one under the caret however long and however
+        wide it is."""
         im = self.input_mode or {}
         title, text = str(im.get("title", "")), str(im.get("text", ""))
-        pos = int(im.get("pos", 0))
-        beside = self.GUT + len(title) + 4 + 12 <= w          # the field never takes less than twelve
-        room = min(56, (w - self.GUT - len(title) - 4) if beside else (w - self.GUT - 3))
+        pos = max(0, min(int(im.get("pos", 0)), len(text)))
+        asked = _cells(title)
+        beside = self.GUT + asked + 4 + 12 <= w          # the field never takes less than twelve
+        room = min(56, (w - self.GUT - asked - 4) if beside else (w - self.GUT - 3))
         room = max(12, min(room, w - self.GUT - 3))
-        start = max(0, pos - (room - 1))
-        shown = text[start:start + room]
-        words = shown + " " * max(0, room - len(shown))
+        shown, caret = _edit_window(text, pos, room)
+        words = shown + " " * max(0, room - _cells(shown))
         bar = (MARKS["bar"], "focus")
         if beside:
             # gutter, the question, the gap, the bar, the words -- and the caret counted to where they begin
             row = [(" " * self.GUT, "text"), (title, "dim"), ("  ", "text"), bar, (words, "input")]
-            return [row], self.GUT + len(title) + 3 + (pos - start)
+            return [row], self.GUT + asked + 3 + caret
         # the question takes a row of its own, so the words begin right after the gutter's bar
         return [[(" " * self.GUT, "text"), (title, "dim")],
-                [(" " * self.GUT, "text"), bar, (words, "input")]], self.GUT + 1 + (pos - start)
+                [(" " * self.GUT, "text"), bar, (words, "input")]], self.GUT + 1 + caret
 
     def _input_lines(self, w: int) -> list:
         """The open text edit: what is asked for, then the words so far on the surface, in a field the
@@ -1433,7 +1555,7 @@ class Tui:
                     (f"{label}:", "sel::dim" if focused else "dim"), ("  ", "text"),
                     (value, "sel::text" if focused else "text")]
             return self._row(self._col_w, segs,
-                             fill=self.GUT + 2 + len(label) + 2 + len(value) + 1 if focused else 0)
+                             fill=self.GUT + 2 + _cells(label) + 2 + _cells(value) + 1 if focused else 0)
 
         def keys(*words):
             """The card's own actions, where the page puts its buttons: the keys that act on it."""
@@ -1475,7 +1597,7 @@ class Tui:
         pack.append(keys("M pick", "R register", "F forget"))
 
         # what Basalt will be started with; each row jumps to its section like the page's edit buttons
-        width = max([len(cell(i)[0]) for i in range(2, len(rows))] or [8])
+        width = max([_cells(cell(i)[0]) for i in range(2, len(rows))] or [8])
         config = [self._section(self._col_w, "This configuration")] + self._card_sub(
             "What Basalt will be started with. Each row jumps to its section.")
         for i in range(2, len(rows)):
@@ -1483,10 +1605,10 @@ class Tui:
             focused = self._focused(i)
             segs = [(MARKS["bar"] if focused else " ", "focus" if focused else "text"),
                     (f"{label}:", "sel::dim" if focused else "dim"),
-                    (" " * (width - len(label) + 3), "text"),
+                    (" " * (width - _cells(label) + 3), "text"),
                     (value, "sel::text" if focused else "text")]
             config.append(self._row(self._col_w, segs,
-                                    fill=self.GUT + 1 + width + 3 + len(value) + 1 if focused else 0))
+                                    fill=self.GUT + 1 + width + 3 + _cells(value) + 1 if focused else 0))
 
         # the server, and its last words
         state = self.state.get("state", "stopped")
@@ -1554,7 +1676,7 @@ class Tui:
         kept = forms.kept_entries(self.base or {}, self.fields)
         cols = 2 if w >= self.FIELD_COLS and len(fields) >= 4 else 1
         cell_w = (w - self.GUT - 4 * (cols - 1)) // cols
-        label_w = min(self.LABEL_MAX, max([len(self._label_text(f)) for f in fields] or [10]) + 2,
+        label_w = min(self.LABEL_MAX, max([_cells(self._label_text(f)) for f in fields] or [10]) + 2,
                       max(self.LABEL_MIN, cell_w - 16))
         built: list = [self._page_head(w, PAGE_TITLES[self.page], PAGE_SUBS[self.page]), self._blank()]
         self._line_of, self._line_of_page = {}, self.page
@@ -1623,7 +1745,7 @@ class Tui:
                 chosen = name == self.model_sel
                 segs = [(" " * self.GUT, "text"), (mark, "focus" if chosen else "text"), (" ", "text"),
                         (name, "sel::text" if chosen else "text")]
-                built.append(self._row(w, segs, fill=self.GUT + 2 + len(name) + self.FILL_ROOM
+                built.append(self._row(w, segs, fill=self.GUT + 2 + _cells(name) + self.FILL_ROOM
                                        if chosen else 0))
             built.append(self._row(w, self._indented(
                 f" {MARKS['sep']} ".join(("M pick", "R register", "F forget")), "dim", 1)))
@@ -1656,9 +1778,9 @@ class Tui:
         # value column's far edge, so the fills down a column all have the same edge
         fill = (self.GUT + 1 + label_w + 1 + value_room + self.FILL_ROOM) if focused else 0
         segs = [(" " * self.GUT, "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
-                (label[:label_w], label_style),
-                (" " * max(1, label_w - len(label) + 1), "text"),
-                (shown[:value_room], value_style)]
+                (_cut(label, label_w), label_style),
+                (" " * max(1, label_w - _cells(label) + 1), "text"),
+                (_cut(shown, value_room), value_style)]
         return self._row(width, segs, fill=fill)
 
     def _hint_of(self, w: int, stop: int, field: dict, warnings: dict, indent: int = 1) -> list:
@@ -1682,7 +1804,7 @@ class Tui:
         lines: list = []
         line = ""
         for word in str(text).split():
-            if line and len(line) + 1 + len(word) > room:
+            if line and _cells(line) + 1 + _cells(word) > room:
                 lines.append(line)
                 line = word
             else:
@@ -1703,11 +1825,11 @@ class Tui:
         used = 0
         for text, style in segs:
             piece = (" " * gap if row else "") + text
-            if row and used + len(piece) > inner - indent:
+            if row and used + _cells(piece) > inner - indent:
                 rows.append(row)
                 row, used, piece = [], 0, text
             row.append((piece, style))
-            used += len(piece)
+            used += _cells(piece)
         rows.append(row)
         return [[(" " * indent, "text")] + r for r in rows]
 
@@ -1722,12 +1844,20 @@ class Tui:
         log. The words keep the line's colour, and a warning or an error says so in words too, so the
         screen never depends on colour alone."""
         sep = f" {MARKS['sep']} "
-        follow = (f"following{sep}f follows again" if self.follow
-                  else f"scrolled back{sep}f follows again")
-        head = [self._row(w, [(" ", "text"), (PAGE_TITLES["logs"], "title"), ("   ", "text"),
-                              (PAGE_SUBS["logs"], "dim")],
-                          [(f"{len(self.log_lines)} lines   {follow}", "accent" if self.follow else "dim")]),
-                self._blank()]
+        follow = "following" if self.follow else "scrolled back"
+        state_style = "accent" if self.follow else "dim"
+        # what the head must keep is the page's name and the state the log is in: the line count gives way
+        # to it, and the subtitle gives way to both, so the screen never stops saying which it is doing
+        for left, right in (
+                ([(" ", "text"), (PAGE_TITLES["logs"], "title"), ("   ", "text"),
+                  (PAGE_SUBS["logs"], "dim")],
+                 [(f"{len(self.log_lines)} lines   ", "dim"), (follow, state_style)]),
+                ([(" ", "text"), (PAGE_TITLES["logs"], "title")],
+                 [(f"{len(self.log_lines)} lines   ", "dim"), (follow, state_style)]),
+                ([(" ", "text"), (PAGE_TITLES["logs"], "title")], [(follow, state_style)])):
+            if self._wide(left) + 3 + self._wide(right) <= w - 1:
+                break
+        head = [self._row(w, left, right), self._blank()]
         indent = 1 + 8 + 2 + 12 + 2                       # the time, the gap and the source's column
         rows: list = []
         for entry in self.log_lines:
@@ -1738,8 +1868,9 @@ class Tui:
             if level in ("warn", "err"):
                 # the level in words as well as in colour: a screen must not carry it by colour alone
                 words = f"{level}  {words}"
+            src = _cut(str(entry.get("src", "")), 12)
             clock = [(" ", "text"), (stamp, "dim"), ("  ", "text"),
-                     (f"{str(entry.get('src', ''))[:12]:<12}", "dim"), ("  ", "text")]
+                     (src + " " * (12 - _cells(src)), "dim"), ("  ", "text")]
             folded = self._folded(w, words, indent)
             if folded:
                 # the time and the source head the words' first line, as the page's grid puts them
@@ -1790,15 +1921,19 @@ class Tui:
             elif line >= top + room:
                 top = line - room + 1
         top = min(max(0, top), max(0, total - h))
-        marks = (1 if top > 0 else 0) + (1 if top + h - 1 < total else 0)
-        room = max(1, h - marks)
+        above = 1 if top > 0 else 0
+        # a marker below is asked for only once the rows it would cost are counted out: a page a row
+        # longer than the screen keeps its last row and loses nothing, so it gets no marker either
+        room = max(1, h - above)
+        below = 1 if top + room < total else 0
+        room = max(1, room - below)
         window = built[top:top + room]
-        if top > 0:
+        if above:
             window = [self._marker(w, f"{MARKS['up']} {top} above{MARKS['sep']}PgUp")] + window
-        if total > top + len(window):
-            window = window + [self._marker(w, f"{MARKS['down']} {total - top - len(window)}"
-                                             f" more{MARKS['sep']}PgDn")]
-        self._win = (top, len(window) - marks)
+        if below:
+            window = window + [self._marker(w, f"{MARKS['down']} {total - top - room}"
+                                              f" more{MARKS['sep']}PgDn")]
+        self._win = (top, room)
         return window
 
     @staticmethod
@@ -1989,6 +2124,33 @@ def _peek_arrow(scr) -> str | None:
         scr.timeout(200)
 
 
+def _character(scr, first: int) -> str | None:
+    """A byte curses had no name for: the start of a UTF-8 character the screen did not assemble into one.
+    getch() hands back bytes, so a model path or an alias in another script arrives as two to four of
+    them; the bytes that follow complete the character -- a terminal sends them together -- and the
+    character is what the form takes. A sequence cut short by a key of its own puts that key back, so
+    nothing typed is ever eaten."""
+    tail = 3 if first >= 0xF0 else 2 if first >= 0xE0 else 1
+    body: list = []
+    scr.timeout(20)
+    try:
+        for _ in range(tail):
+            byte = scr.getch()
+            if not 0x80 <= byte < 0xC0:                 # -1 on a timeout, or a key of its own
+                if byte >= 0:
+                    _push_back(scr, byte)
+                return None
+            body.append(byte)
+    finally:
+        scr.timeout(200)
+    try:
+        return bytes([first, *body]).decode("utf-8")
+    except UnicodeDecodeError:
+        for byte in reversed(body):                     # not a character after all: back to the screen
+            _push_back(scr, byte)
+        return None
+
+
 def _symbol(key: int) -> str | None:
     """One getch() as the model's key names."""
     import curses
@@ -2083,6 +2245,10 @@ def _loop(scr, tui: Tui) -> None:
             continue
         if key == 27:
             sym = _peek_arrow(scr)
+        elif key >= 0xC0:
+            sym = _character(scr, key)          # the start of a character curses could not name
+            if sym is None:
+                continue
         else:
             sym = _symbol(key)
             if sym is None:

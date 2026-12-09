@@ -47,6 +47,18 @@ def focus_field(t: dtui.Tui, page: str, key: str) -> None:
     t.focus[page] = next(i for i, (kind, f) in enumerate(rows) if kind == "field" and f["key"] == key)
 
 
+def _char_at(text: str, cell: int) -> str:
+    """The character a terminal's grid puts at `cell` cells into `text`. A combining mark takes no cell of
+    its own: it belongs to the character before it, so the caret beside it stands on the next one."""
+    used = 0
+    for ch in text:
+        wide = dtui._cell_of(ch)
+        if wide and used == cell:
+            return ch
+        used += wide
+    return ""
+
+
 class Bootstrap(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -182,6 +194,102 @@ class ArrowFallback(unittest.TestCase):
         scr = self.FakeScr([91, 120])                   # Esc [ then something that is not an arrow
         self.assertEqual(dtui._peek_arrow(scr), "esc")
         self.assertEqual(scr.ungets, [120, 91])         # the bytes come back in order
+
+    def test_a_character_curses_could_not_name_is_assembled(self):
+        # a real getch() hands back the bytes of a UTF-8 character one at a time, in every locale
+        for seq, want in (([0xC3, 0xA9], "é"), ([0xE4, 0xB8, 0xAD], "中"),
+                          ([0xF0, 0x9F, 0x9A, 0x80], "\U0001f680")):
+            scr = self.FakeScr(seq[1:])                 # the start byte is the caller's, not the screen's
+            self.assertEqual(dtui._character(scr, seq[0]), want, seq)
+            self.assertEqual(scr.timeouts, [20, 200])
+
+    def test_a_sequence_cut_short_puts_what_followed_back(self):
+        scr = self.FakeScr([120])                       # a start byte, then a key of its own
+        self.assertIsNone(dtui._character(scr, 0xC3))
+        self.assertEqual(scr.ungets, [120])
+        scr = self.FakeScr([-1])                        # a start byte and nothing after it
+        self.assertIsNone(dtui._character(scr, 0xC3))
+        self.assertEqual(scr.ungets, [])
+        scr = self.FakeScr([0x41])                      # a start byte and a byte that cannot follow it
+        self.assertIsNone(dtui._character(scr, 0xC3))
+        self.assertEqual(scr.ungets, [0x41])
+        scr = self.FakeScr([0x80, 0x80])                # bytes that are no character at all
+        self.assertIsNone(dtui._character(scr, 0xE0))
+        self.assertEqual(scr.ungets, [0x80, 0x80])      # and they go back in order
+
+    def test_a_stray_continuation_byte_is_dropped_rather_than_decoded(self):
+        self.assertEqual(dtui._symbol(0x80), None)      # _loop only assembles from a start byte
+        self.assertEqual(dtui._symbol(0xBF), None)
+        self.assertEqual(dtui._symbol(10), "enter")     # and the keys it does name still stand
+        self.assertEqual(dtui._symbol(ord("a")), "a")
+
+
+class Cells(unittest.TestCase):
+    """A terminal's grid counts cells, and a cell is not always a character: the layout measures in cells so
+    that a model path, an alias or a log line in any script neither runs past the screen nor puts the
+    caret beside the wrong character."""
+
+    def test_a_wide_character_takes_two_cells_and_a_combining_mark_none(self):
+        self.assertEqual(dtui._cells("abc"), 3)
+        self.assertEqual(dtui._cells("中文"), 4)
+        self.assertEqual(dtui._cells("e\u0301"), 1)          # e with an accent above it
+        self.assertEqual(dtui._cells("\u00e9"), 1)           # the same accent precomposed
+        self.assertEqual(dtui._cell_of("\u0301"), 0)
+
+    def test_a_cut_keeps_whole_characters(self):
+        self.assertEqual(dtui._cut("abc", 2), "ab")
+        self.assertEqual(dtui._cut("中文", 3), "中")           # the second would not fit whole
+        self.assertEqual(dtui._cut("abc", 0), "")
+        self.assertEqual(dtui._cut("", 5), "")
+
+    def test_a_wide_value_never_reaches_past_the_screen(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        panel = Panel(Path(tmp.name))
+        self.addCleanup(panel.close)
+        t = sync_tui(panel)
+        wide = "模型/路徑/very-long-name-that-goes-on.basalt"
+        for page in dtui.PAGES:
+            t._show_page(page)
+            for w, h in ((40, 12), (80, 24), (120, 30), (200, 50)):
+                t.values["model"] = wide
+                for line in t.frame(w, h):
+                    self.assertLessEqual(t._wide(line), w, f"{page} at {w}x{h}: {line!r}")
+
+    def test_the_caret_stands_on_the_character_it_is_beside(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        panel = Panel(Path(tmp.name))
+        self.addCleanup(panel.close)
+        t = sync_tui(panel)
+        t._show_page("model")
+        # a caret inside a wide word, or among combining marks: the character under it is the one it stands on
+        for text, pos in (("模型路径", 3), ("模型路径", 1), ("a\u0301b", 2), ("é\u0301中é中", 3), ("x" * 60, 40)):
+            t.input_mode = {"title": "model", "text": text, "pos": pos}
+            for w in (40, 80, 120, 200):
+                rows, at = t._input_field(w)
+                row = rows[-1]
+                shown = row[-1][0]
+                # where the words begin: everything on the row before them, in cells
+                cell = at - sum(dtui._cells(text) for text, style in row if style != "input")
+                self.assertLess(at, w, f"the caret left the screen at {w}")
+                self.assertLess(cell, len(shown), f"the caret is past the words at {w}")
+                self.assertEqual(_char_at(shown, cell), text[pos],
+                                 f"{text[:12]!r} at {pos}, {w}: the caret is not on its character")
+
+    def test_the_typed_character_reaches_the_form(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        panel = Panel(Path(tmp.name))
+        self.addCleanup(panel.close)
+        t = sync_tui(panel)
+        focus_field(t, "model", "model")
+        t.key("enter")
+        for ch in "模型路径":
+            t.key(ch)
+        t.key("enter")
+        self.assertEqual(t.values["model"], "模型路径")
+        self.assertIsNone(t.input_mode)
 
 
 class Keys(unittest.TestCase):
@@ -823,6 +931,108 @@ class Holds(unittest.TestCase):
                        key=lambda line: self.t._wide(line))
             self.assertGreaterEqual(self.t._wide(rule), w - 1,
                                     f"the rule is {self.t._wide(rule)} on a {w}-wide screen")
+
+    def test_a_page_that_fits_keeps_its_last_row_and_gets_no_marker(self):
+        # a marker is for a row left out of sight: one that stands over a page that fits pushes its own
+        # last row off the screen and says there is more where there is none
+        self.t._show_page("logs")
+        for w, h in ((40, 12), (80, 24), (120, 30)):
+            built = self.t._logs_content(w, h)
+            self.assertLessEqual(len(built), h)
+            window = self.t._window(w, h, built)
+            self.assertEqual(len(window), len(built), f"logs at {w}x{h} lost a row to a marker")
+            for line in window:
+                self.assertNotIn(dtui.MARKS["down"], "".join(text for text, _ in line),
+                                 f"a marker on a page that fits at {w}x{h}")
+
+    def test_the_logs_page_keeps_saying_which_it_is_doing_at_any_width(self):
+        # the following state is what changes under the user's hand, so it is the part kept when the
+        # row is too short for the line count as well
+        self.t._show_page("logs")
+        self.t.append_log([{"t": time.time(), "src": "engine", "lvl": "info", "msg": "up"}])
+        for w, h in ((44, 16), (60, 20), (80, 24), (120, 30)):
+            shown = "".join("".join(text for text, _ in line) for line in self.t.frame(w, h))
+            self.assertIn("following", shown, f"the following state is gone at {w}x{h}")
+        self.t.follow = False
+        for w in (44, 80, 120):
+            shown = "".join("".join(text for text, _ in line) for line in self.t.frame(w, 24))
+            self.assertIn("scrolled back", shown, f"the scrolled-back state is gone at {w}")
+
+    def test_a_banner_s_message_folds_and_says_what_it_could_not_show(self):
+        # the page breaks a banner's words rather than clipping them, so no width loses the middle -- and a
+        # message longer than the screen can spare says so in words rather than quietly ending
+        msg = "the engine could not be found: install it or set its path in the advanced page"
+        self.t._say("err", msg)
+        for w in (40, 44, 60, 80, 120):
+            rows = self.t._banner_lines(w, 6)
+            shown = "".join("".join(text for text, _ in row) for row in rows)
+            for word in msg.split():
+                self.assertIn(word, shown, f"the banner lost {word!r} at {w}")
+            self.assertIn("Esc clears", shown)
+            self.assertLessEqual(len(rows), 6)
+            for row in rows:
+                self.assertLessEqual(self.t._wide(row), w, f"the banner reached past {w}")
+        # a message longer than the budget says how many rows of it are out of sight
+        rows = self.t._banner_lines(40, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("more", "".join(text for text, _ in rows[0]))
+
+    def test_a_banner_never_costs_the_strip_its_place(self):
+        # however long the message, the launch strip and the page's own keys stay on the screen
+        self.t.port_warning = ("port 8080 is already in use -- another program holds it, quite possibly a "
+                               "Basalt server that is running; the panel listens on 8099 instead.")
+        self.t.message = ("err", "the engine could not be found: " + "install it or set its path " * 6)
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            top = dtui.PAGE_KEYS[page][0][0]                 # the key the page is least willing to lose
+            for w, h in ((40, 12), (44, 16), (60, 20), (80, 24), (120, 30), (200, 50)):
+                lines = self.t.frame(w, h)
+                self.assertEqual(len(lines), h, f"{page} at {w}x{h}: {len(lines)} rows")
+                shown = "".join("".join(text for text, _ in line) for line in lines)
+                self.assertIn("Start", shown, f"the strip is gone at {w}x{h} on {page}")
+                self.assertIn(top, shown, f"the page lost its {top!r} key at {w}x{h}")
+
+    def test_the_endpoint_is_shown_whever_the_panel_provides_it(self):
+        # the panel decides when the endpoint belongs to a server that is or is becoming up
+        self.t.state = {"state": "starting", "endpoint": "http://127.0.0.1:8080", "port": 8080}
+        head = "".join(text for text, _ in self.t.frame(120, 30)[0])
+        self.assertIn("http://127.0.0.1:8080", head)
+        self.t.state = {"state": "stopped"}
+        head = "".join(text for text, _ in self.t.frame(120, 30)[0])
+        self.assertNotIn("http://", head)
+
+    def test_a_group_is_dropped_by_its_priority_and_not_by_its_place(self):
+        # _groups is handed priorities, not positions: the lowest goes first whatever place it holds
+        row = self.t._groups(40, [("brand", "brand")],
+                             [[("first-group", "dim")], [("second-group", "dim")],
+                              [("third-group", "dim")]],
+                             priority=[1, 3, 2])
+        shown = "".join(text for text, _ in row)
+        self.assertIn("second-group", shown, "the group with the highest priority must stay")
+        self.assertIn("third-group", shown)
+        self.assertNotIn("first-group", shown, "the group with the lowest priority must be the one gone")
+
+    def test_a_profile_or_model_the_panel_could_not_name_does_not_end_the_terminal(self):
+        self.t.profiles = [{"name": "qwen"}, "not a profile", {"size": 1}]
+        self.t._pick_profile()
+        self.assertIn("qwen", self.t.overlay["items"])
+        self.assertNotIn("not a profile", self.t.overlay["items"])
+        self.t.overlay = None
+        self.t.models = [{"name": "m"}, {"path": "/x"}]
+        self.t._pick_model()
+        self.assertEqual(self.t.overlay["items"], ["m"])
+        self.t.overlay = None
+        self.t.models = [{"path": "/x"}]
+        self.t._pick_model()
+        self.assertIsNone(self.t.overlay)
+        self.assertEqual(self.t.message[0], "err")
+
+    def test_a_profile_that_does_not_answer_with_a_config_is_said_aloud(self):
+        self.t._profile_loaded("qwen", ["not", "a", "config"])
+        self.assertEqual(self.t.message[0], "err")
+        self.assertIn("qwen", self.t.message[1])
+        self.t._profile_loaded("qwen", {"version": 2, "models": [{}]})
+        self.assertEqual(self.t.message[0], "ok")
 
 
 class Answers(unittest.TestCase):

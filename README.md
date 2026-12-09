@@ -61,6 +61,26 @@ bin/basalt serve --config basalt_config.json
 The server listens on 127.0.0.1. Every setting: [configuration](docs/configuration/index.md). More examples:
 [example configurations](docs/configuration/examples.md).
 
+## Control panel
+
+A page, a window and a terminal that configure a model pack and start and stop the server, before the server
+runs and while it runs: point at a `.basalt` pack or pick one of the registered names, edit the documented
+settings with Basalt's own parser as the validator, keep named profiles, import and export version 2 config
+files, and watch the managed server's state and log. The panel starts `bin/basalt serve` itself, stops only
+what it started, refuses a config Basalt would refuse, and listens on this PC only.
+
+```sh
+bin/basalt controller                    # the page: http://127.0.0.1:8080
+python3 -m desktop                       # the same panel in a GTK window (Linux)
+python3 -m desktop --tui                 # the same panel in the terminal
+```
+
+The page needs only a browser; the window needs the system Python's GTK 4 and libadwaita (PyGObject); the
+terminal needs Python's curses module; and the panel runs on Python 3.12 or newer. Full guide, including the
+system-menu entries: [controller](docs/controller.md).
+
+<p align="center"><img src="docs/img/controller-overview.png" alt="The Basalt controller window" width="760"></p>
+
 ## Models
 
 | Model | Context | Drafter | Images | Pack | Precision |
@@ -90,7 +110,7 @@ How a request names a video, and the limits: [video](docs/running.md#video).
 
 ## Documentation
 
-- **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
+- **Run:** [running](docs/running.md), [controller](docs/controller.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
   [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
   [documents](docs/configuration/documents.md),
   [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
@@ -108,6 +128,9 @@ How a request names a video, and the limits: [video](docs/running.md#video).
   (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
   (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
   kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+- **Control panel:** the controller page, the native window and the panel between them were coded by
+  Qwen4-35B (`qwen4-35b-a3b`), an AI coding agent working from a human maintainer's direction;
+  [controller](docs/controller.md).
 - **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash) and [Google](https://huggingface.co/google) (Gemma 4), under the licences on their cards;
   [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
   [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.

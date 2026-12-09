@@ -3,9 +3,10 @@
 The server's own path is graceful (QUIT, wait, terminate, kill). This is the guarantee behind it for the cases where
 none of that runs: SIGKILL, a crash, a closed console, also while the model is still loading.
 
-* Linux: the child gets PR_SET_PDEATHSIG = SIGKILL. The kernel ties the signal to the thread that forked the child,
-  not to the process, so every start is made by one long-lived anchor thread; a request thread that starts an engine
-  and then finishes would otherwise take the engine down with it.
+* Linux: the child gets PR_SET_PDEATHSIG (SIGKILL by default; a caller may ask for another signal -- the panel's
+  scoped server asks for SIGTERM so systemd-run can forward a graceful stop to its scope). The kernel ties the
+  signal to the thread that forked the child, not to the process, so every start is made by one long-lived anchor
+  thread; a request thread that starts an engine and then finishes would otherwise take the engine down with it.
 * Windows: the child joins a job object that kills its members when the last handle closes; the only handle is ours.
 * Everywhere: the child gets its own process group, so a terminal Ctrl+C reaches the server only, which then ends
   the engine the clean way.
@@ -68,14 +69,14 @@ def _the_anchor() -> _Anchor:
         return _anchor
 
 
-def _child_setup(parent: int, then=None):
-    """The child's preexec function: its own process group, and (Linux) SIGKILL when the starting thread ends."""
+def _child_setup(parent: int, then=None, death=signal.SIGKILL):
+    """The child's preexec function: its own process group, and (Linux) `death` when the starting thread ends."""
     def run() -> None:
         os.setpgid(0, 0)
         if _prctl is not None:
-            _prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
+            _prctl(PR_SET_PDEATHSIG, int(death), 0, 0, 0)
             if os.getppid() != parent:                  # the parent died between fork and prctl
-                os.kill(os.getpid(), signal.SIGKILL)
+                os.kill(os.getpid(), death)
         if then is not None:
             then()
     return run
@@ -134,14 +135,15 @@ def _remember(child: subprocess.Popen) -> subprocess.Popen:
     return child
 
 
-def popen(args, **kw) -> subprocess.Popen:
-    """``subprocess.Popen(args, **kw)`` for a process that must not outlive the server."""
+def popen(args, death_signal=None, **kw) -> subprocess.Popen:
+    """``subprocess.Popen(args, **kw)`` for a process that must not outlive the server. `death_signal` picks the
+    signal the kernel sends when the starting process ends (Linux); SIGKILL by default."""
     if WINDOWS:
         kw["creationflags"] = kw.get("creationflags", 0) | NEW_PROCESS_GROUP
         child = subprocess.Popen(args, **kw)
         _contain(child)
         return _remember(child)
-    kw["preexec_fn"] = _child_setup(os.getpid(), kw.get("preexec_fn"))
+    kw["preexec_fn"] = _child_setup(os.getpid(), kw.get("preexec_fn"), death_signal or signal.SIGKILL)
     return _remember(_the_anchor().call(lambda: subprocess.Popen(args, **kw)))
 
 

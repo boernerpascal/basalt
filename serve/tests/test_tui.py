@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from desktop import tui as dtui  # noqa: E402
-from desktop.api import Api  # noqa: E402
+from desktop.api import Api, ApiError  # noqa: E402
 from serve.tests.test_controller import Panel, make_cfg  # noqa: E402
 
 
@@ -695,6 +695,221 @@ class Look(unittest.TestCase):
         self.assertIn("spilled to the SSD", shown)
         self.assertNotIn("the experts do not fit: spilled to the SSD spilled to the SSD spilled",
                          shown.split("\n")[3] if len(shown.split("\n")) > 3 else "")
+
+
+class Holds(unittest.TestCase):
+    """What the screen must keep whatever the form holds, the panel answers, or the keys do. Every one of
+    these was a way the terminal could break, and each is cheap to check without a display."""
+
+    SIZES = [(w, h) for w in (40, 44, 60, 80, 100, 120, 160, 200) for h in (12, 16, 24, 30, 50)]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.panel = Panel(Path(self.tmp.name))
+        self.addCleanup(self.panel.close)
+        self.t = sync_tui(self.panel)
+
+    def assert_fits(self, t: dtui.Tui, w: int, h: int, where: str) -> None:
+        """Every row of the frame is the screen's width or less, has the height it asked for, and wears a
+        style the palette knows."""
+        lines = t.frame(w, h)
+        self.assertEqual(len(lines), h, f"{where} at {w}x{h}: {len(lines)} rows")
+        for i, line in enumerate(lines):
+            wide = t._wide(line)
+            self.assertLessEqual(wide, w, f"{where} at {w}x{h}, row {i} is {wide} wide: "
+                                          f"{''.join(text for text, _ in line)!r}")
+            for _text, style in line:
+                self.assertIn(style, dtui.STYLES, f"{where} at {w}x{h}, row {i}: style {style!r}")
+
+    def test_no_row_reaches_past_the_screen_on_any_page_at_any_size(self):
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            for w, h in self.SIZES:
+                self.assert_fits(self.t, w, h, page)
+
+    def test_a_model_path_longer_than_the_screen_does_not_widen_the_strip(self):
+        self.t.values["model"] = "/models/" + "pack-" * 60 + ".gguf"
+        for w, h in self.SIZES:
+            self.assert_fits(self.t, w, h, "the launch strip")
+        # and the strip still says what it will start with
+        self.assertIn("model ", frame_text(self.t, 200, 40))
+
+    def test_the_summary_keeps_every_group_when_the_note_takes_a_row(self):
+        self.t.message = ("warn", "the settings changed: stop and start again to apply them")
+        strip = frame_text(self.t, 120, 30).split("\n")
+        self.assertIn("endpoint", " ".join(strip), "the note pushed the summary's own groups off")
+
+    def test_the_note_takes_a_row_of_itself_rather_than_cutting_the_summary(self):
+        self.t.message = ("warn", "x" * 200)
+        for w, h in self.SIZES:
+            self.assert_fits(self.t, w, h, "the note")
+
+    def test_every_overlay_stays_inside_the_screen_and_keeps_its_own_keys(self):
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            for w, h in self.SIZES:
+                self.t.overlay = {"kind": "help"}
+                self.assert_fits(self.t, w, h, "the help")
+                shown = frame_text(self.t, w, h)
+                self.assertIn("the pages", shown, f"the help lost its keys at {w}x{h}")
+                self.t.overlay = {"kind": "confirm", "text": "Delete the profile " + "very-long-name." * 20
+                                                          + "? (y/n)", "on_yes": lambda: None}
+                self.assert_fits(self.t, w, h, "the confirmation")
+                self.assertIn("yes", frame_text(self.t, w, h), f"the confirmation lost its keys at {w}x{h}")
+                self.t.overlay = {"kind": "picker", "title": "profiles",
+                                  "items": [f"profile-{n}" for n in range(60)], "cursor": 0,
+                                  "on_pick": lambda i: None, "allow_delete": True}
+                self.assert_fits(self.t, w, h, "the picker")
+                self.assertIn("Esc cancels", frame_text(self.t, w, h),
+                              f"the picker lost its own keys at {w}x{h}")
+            self.t.overlay = None
+
+    def test_an_edit_asks_its_question_and_keeps_the_caret_on_its_character(self):
+        for w, h in self.SIZES:
+            self.t.input_mode = {"title": "export the config to (a .json path)",
+                                 "text": "/models/" + "deep/" * 40 + "pack.gguf", "pos": 0,
+                                 "on_done": lambda text: None}
+            self.assert_fits(self.t, w, h, "the open edit")
+            for pos in (0, 1, 7, 33, len(self.t.input_mode["text"])):
+                self.t.input_mode["pos"] = pos
+                at = self.t.input_cursor(w, h)
+                self.assertIsNotNone(at)
+                self.assertTrue(0 <= at[0] < w and 0 <= at[1] < h, f"{w}x{h} pos {pos}: {at}")
+                lines = self.t.frame(w, h)
+                over, offset, char = lines[at[1]], 0, None
+                for text, _style in over:
+                    if offset <= at[0] < offset + len(text):
+                        char = text[at[0] - offset]
+                        break
+                    offset += len(text)
+                self.assertEqual(char, self.t.input_mode["text"][pos]
+                                 if pos < len(self.t.input_mode["text"]) else " ",
+                                 f"{w}x{h} pos {pos}: the caret is over {char!r}")
+            self.t.input_mode = None
+
+    def test_a_key_that_means_nothing_to_a_field_is_not_a_crash(self):
+        # three quarters of the form's fields offer no choices, and Left and Right are ordinary keys to
+        # press on a form: they must do nothing, not end the terminal
+        plain = [f for f in self.t.fields if f["type"] not in ("select", "tri")]
+        self.assertGreater(len(plain), len(self.t.fields) // 2)
+        self.t._show_page("model")
+        for stop in range(len(self.t._focus_rows())):
+            self.t.focus["model"] = stop
+            for sym in ("left", "right"):
+                self.t.key(sym)
+        self.assertEqual(self.t.overlay, None)
+        self.assertEqual(self.t.input_mode, None)
+
+    def test_the_page_says_the_same_thing_when_it_is_laid_out_twice(self):
+        # the scroll follows the focus; if it depended on the render before it, the page would creep a row
+        # on every redraw and a test reading the frame would not read what the terminal was shown
+        self.t.append_log([{"t": time.time(), "src": "engine", "lvl": "info", "msg": f"line {n}"}
+                           for n in range(80)])
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            for _ in range(6):
+                self.t.key("down")
+            for w, h in self.SIZES:
+                first = [self.t._wide(line) for line in self.t.frame(w, h)]
+                for _ in range(3):
+                    self.assertEqual([self.t._wide(line) for line in self.t.frame(w, h)], first,
+                                     f"{page} at {w}x{h} moved under a second look")
+
+    def test_the_footer_rule_reaches_the_screen_s_edge(self):
+        for w, h in ((40, 12), (80, 24), (120, 30)):
+            lines = self.t.frame(w, h)
+            rule = max((line for line in lines if line and line[0][0].strip() == ""),
+                       key=lambda line: self.t._wide(line))
+            self.assertGreaterEqual(self.t._wide(rule), w - 1,
+                                    f"the rule is {self.t._wide(rule)} on a {w}-wide screen")
+
+
+class Answers(unittest.TestCase):
+    """The panel is another program. Whatever it sends -- a refusal, an empty answer, one this terminal
+    cannot read -- the terminal keeps running, keeps saying something, and never ends in a traceback."""
+
+    class Odd:
+        """A panel that answers in the ways a panel need not."""
+        url = "http://127.0.0.1:1/"
+
+        def __init__(self):
+            import serve.controller as c
+            self.fields_def = c.FIELD_DEFS
+            self.state_answer = {"state": "loading"}
+
+        def fields(self):
+            return self.fields_def
+
+        def defaults(self):
+            return {"config": {"version": 2, "models": [{}]}}
+
+        def profiles(self):
+            return []
+
+        def models(self):
+            return {}
+
+        def state(self):
+            return self.state_answer
+
+        def logs(self, after=0, limit=300):
+            return {"lines": [{"msg": "a line"}], "last": "not a whole number"}
+
+    def test_a_panel_that_sends_no_fields_is_a_refusal_and_not_a_traceback(self):
+        t = dtui.Tui(self.Odd(), 46515)
+        t.api.fields = lambda: {}
+        with self.assertRaises(ApiError) as caught:
+            t.bootstrap()
+        self.assertIn("fields", str(caught.exception))
+
+    def test_a_panel_that_sends_nothing_else_still_opens_the_form(self):
+        t = dtui.Tui(self.Odd(), 46515)
+        t.bootstrap()
+        self.assertTrue(t.fields)
+        t.page = "model"
+        for w, h in ((40, 12), (120, 30)):
+            self.assertEqual(len(t.frame(w, h)), h)
+
+    def test_the_poll_keeps_polling_when_the_panel_says_something_unreadable(self):
+        # a poll thread that ends takes the state and the log with it, and the screen would sit there
+        # looking alive while every number on it was stale
+        odd = self.Odd()
+        t = dtui.Tui(odd, 46515)
+        t.bootstrap()
+        t._poll_state = None
+        odd.state_answer = {"state": "ready", "pid": 7}
+        t._stop.clear()
+        state, lines = t._poll_once()
+        self.assertEqual(state["state"], "ready")
+        self.assertEqual(lines, [{"msg": "a line"}])
+        self.assertEqual(t.log_cursor, 0, "a last that is not a whole number must not move the cursor")
+
+    def test_a_worker_that_cannot_finish_says_so_on_the_screen(self):
+        odd = self.Odd()
+
+        def refused(name):
+            raise KeyError("config")
+
+        t = dtui.Tui(odd, 46515)
+        t.bootstrap()
+        t._spawn(lambda: refused("p"))
+        for _ in range(200):
+            t.drain()
+            if t.message:
+                break
+            time.sleep(0.01)
+        self.assertIsNotNone(t.message, "a worker ended without telling the screen")
+        self.assertEqual(t.message[0], "err")
+
+    def test_the_panel_s_port_is_taken_only_when_it_said_which(self):
+        t = dtui.Tui(self.Odd(), 46515)
+        t.bootstrap()
+        t._moved({})
+        self.assertEqual(t.message[0], "err")
+        t._moved({"moved": True, "port": 47000})
+        self.assertEqual(t.panel_port, 47000)
+        self.assertEqual(t.message[0], "ok")
 
 
 if __name__ == "__main__":

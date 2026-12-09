@@ -1934,7 +1934,9 @@ def _draw(scr, tui: Tui, attrs: dict) -> None:
             break
         x = 0
         for text, style in segments:
-            room = w - 1 - x
+            # the screen's last column is written too, so a rule runs to its edge; curses refuses the
+            # bottom-right cell of the screen and the refusal is caught below
+            room = w - x
             if room <= 0:
                 break
             chunk = text[:room]

@@ -216,6 +216,8 @@ class Tui:
         self._line_of: dict[int, int] = {}       # where the last render put each focus stop, for scrolling
         self._line_of_page = ""
         self._label_w_of_page = 0                # the label column the last render used, for a hint's indent
+        self._hint_stop: int | None = None       # the focus stop the last render put a hint under
+        self._hint_rows = 0                      # and how many rows that hint took
         self._win = (0, 0)                       # the last render's window: its top row and its rows
         self.lock = threading.Lock()
         self.inbox: queue.Queue = queue.Queue()
@@ -810,24 +812,25 @@ class Tui:
         rows = self._focus_rows()
         if not rows:
             return
-        i = min(max(self.focus[self.page] + delta, 0), len(rows) - 1)
-        self.focus[self.page] = i
-        self._keep_in_sight()
+        self.focus[self.page] = min(max(self.focus[self.page] + delta, 0), len(rows) - 1)
 
     def _keep_in_sight(self) -> None:
         """A page longer than the screen scrolls under the focused row: the row stays where it can be read,
-        which is the one thing a form must never lose. The map of rows comes from the render before this
-        one, which is the render the reader is looking at."""
+        which is the one thing a form must never lose. It reads the map of the render just drawn, because
+        the focused field's own hint takes rows and moves every line under it."""
         if self._line_of_page != self.page or not self._win[1]:
             return
         line = self._line_of.get(self.focus.get(self.page, 0))
         top, room = self._win
         if line is None:
             return
+        # the row a hint sits under keeps its hint in sight with it
+        room -= self._hint_rows if self._hint_stop == self.focus.get(self.page) else 0
+        room = max(1, room)
         if line < top:
             self.scroll[self.page] = line
-        elif line >= top + max(1, room):
-            self.scroll[self.page] = line - max(1, room) + 1
+        elif line >= top + room:
+            self.scroll[self.page] = line - room + 1
 
     def _focused_field(self) -> dict | None:
         rows = self._focus_rows()
@@ -1067,6 +1070,10 @@ class Tui:
         bottom = self._bottom_lines(w)
         self._content_h = max(1, h - len(head) - len(banners) - len(bottom))
         content = self._content_lines(w, self._content_h)
+        before = self.scroll.get(self.page, 0)
+        self._keep_in_sight()                    # the map of the page this render just laid out
+        if self.scroll.get(self.page, 0) != before:
+            content = self._content_lines(w, self._content_h)
         # the content is padded to the room it was given, so the footer never moves: a short page leaves
         # its air above the strip, where the page's own cards leave theirs
         content += [[]] * (self._content_h - len(content))
@@ -1510,6 +1517,7 @@ class Tui:
                     blocks.append({"title": None, "fields": []})
                 blocks[-1]["fields"].append(payload)
         grouped = len(PAGE_GROUPS[self.page]) > 1
+        self._hint_stop = None
         stop = 0
         for block in blocks:
             if block.get("title") is not None and grouped:
@@ -1543,7 +1551,10 @@ class Tui:
                 built.append(segs)
                 self._label_w_of_page = label_w
                 for index, field in chosen:
-                    built.extend(self._hint_of(w, index, field, warnings))
+                    hint = self._hint_of(w, index, field, warnings)
+                    if hint:
+                        built.extend(hint)
+                        self._hint_stop, self._hint_rows = index, len(hint)
                 i += take
             stop += len(page_fields)
         if self.page == "model" and (self.models or not kept):

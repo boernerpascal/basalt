@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import pty
+import re
 import struct
 import subprocess
 import sys
@@ -582,6 +583,118 @@ class LauncherTui(unittest.TestCase):
             self.assertFalse(self.page_up(port), "the idle daemon panel never ended itself")
         finally:
             os.close(master)
+
+
+class Look(unittest.TestCase):
+    """The frame's own language, and the two things the design must not cost a form: the focused row stays
+    in sight on a page longer than the screen, and the caret stands on the character it is over."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.panel = Panel(self.dir)
+        self.addCleanup(self.panel.close)
+        self.t = sync_tui(self.panel)
+
+    def test_the_terminal_wears_the_page_s_own_tokens(self):
+        """Every colour the screen uses is a token of serve/web/app.css, at that token's own value: the
+        terminal's palette is a copy of the page's, not a design of its own."""
+        css = (Path(__file__).resolve().parents[2] / "serve" / "web" / "app.css").read_text(encoding="utf-8")
+        worn = 0
+        for name, (token, hexv, _index) in dtui.PALETTE.items():
+            if not token.startswith("--"):
+                continue
+            found = re.search(re.escape(token) + r":\s*(#[0-9A-Fa-f]{6})", css)
+            self.assertIsNotNone(found, f"{name}: the page has no {token}")
+            self.assertEqual(found.group(1).lower(), hexv.lower(), name)
+            worn += 1
+        self.assertGreaterEqual(worn, 10)
+
+    def test_every_style_wears_a_colour_the_palette_knows(self):
+        for name, (fg, bg, bold) in dtui.STYLES.items():
+            self.assertIsInstance(bold, bool, name)
+            for token in (fg, bg or "ground"):
+                self.assertIn(token, dtui.IDX_OF, f"{name}: {token}")
+
+    def test_the_frame_draws_nothing_the_screen_cannot_wear(self):
+        """Every style the frame emits is one the colours know, on every page, at every width, with an
+        overlay and an edit open -- a style that exists only in the frame would be drawn as nothing."""
+        sizes = ((44, 14), (60, 20), (80, 24), (120, 30), (200, 50))
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            for w, h in sizes:
+                for line in self.t.frame(w, h):
+                    for _text, style in line:
+                        self.assertIn(style, dtui.STYLES, f"{page} {w}x{h}: {style}")
+        self.t._show_page("overview")
+        self.t.key("?")
+        for line in self.t.frame(120, 30):
+            for _text, style in line:
+                self.assertIn(style, dtui.STYLES)
+        self.t.overlay = None
+        self.t._show_page("model")
+        self.t.key("enter")
+        for line in self.t.frame(120, 30):
+            for _text, style in line:
+                self.assertIn(style, dtui.STYLES)
+
+    def test_the_ascii_marks_cover_every_mark_and_are_plain(self):
+        """A screen that is not UTF-8 gets the ASCII set: the same marks under the same names, so nothing
+        the frame asks for can be missing, and none of them can be drawn as a box."""
+        self.assertEqual(set(dtui.MARKS_ASCII), set(dtui.MARKS_UNI))
+        for mark in dtui.MARKS_ASCII.values():
+            self.assertTrue(mark.isascii() and mark, mark)
+
+    def test_a_page_longer_than_the_screen_keeps_the_focused_row_in_sight(self):
+        self.t._show_page("advanced")
+        rows = self.t._focus_rows()
+        self.assertGreater(len(rows), 12, "the test needs a page that does not fit")
+        for _ in range(len(rows)):
+            self.t.key("down")
+            self.t.frame(80, 24)                 # the loop draws between keys, and scrolls from what it drew
+        last = rows[-1][1]
+        shown = "\n".join("".join(text for text, _ in line) for line in self.t.frame(80, 24))
+        self.assertIn(dtui.Tui._label_text(last), shown)
+        for _ in range(len(rows)):
+            self.t.key("up")
+            self.t.frame(80, 24)
+        shown = "\n".join("".join(text for text, _ in line) for line in self.t.frame(80, 24))
+        self.assertIn(dtui.Tui._label_text(rows[0][1]), shown)
+
+    def test_the_caret_stands_on_the_character_it_is_over(self):
+        text = "/models/a-very-long-model-file-name.basalt"
+        for page in ("model", "generation", "server", "advanced"):
+            for moves in ("", "left", "home", "end"):
+                self.t._show_page(page)
+                self.t.focus[page] = 0
+                self.t.key("enter")
+                for ch in text:
+                    self.t.key(ch)
+                for _ in range(3):
+                    self.t.key(moves)
+                at = self.t.input_cursor(100, 28)
+                self.assertIsNotNone(at, page)
+                frame = self.t.frame(100, 28)
+                self.assertTrue(0 <= at[1] < len(frame) and 0 <= at[0] < 100, at)
+                over, offset, char = frame[at[1]], 0, None
+                for seg, _style in over:
+                    if offset <= at[0] < offset + len(seg):
+                        char = seg[at[0] - offset]
+                        break
+                    offset += len(seg)
+                pos = self.t.input_mode["pos"]
+                self.assertEqual(char, text[pos] if pos < len(text) else " ", f"{page} {moves!r}")
+                self.t.key("esc")
+
+    def test_a_log_line_longer_than_the_screen_is_folded_not_cut(self):
+        self.t._show_page("logs")
+        self.t.append_log([{"t": time.time(), "src": "engine", "lvl": "info",
+                            "msg": "the experts do not fit: " + "spilled to the SSD " * 12}])
+        shown = "\n".join("".join(text for text, _ in line) for line in self.t.frame(80, 24))
+        self.assertIn("spilled to the SSD", shown)
+        self.assertNotIn("the experts do not fit: spilled to the SSD spilled to the SSD spilled",
+                         shown.split("\n")[3] if len(shown.split("\n")) > 3 else "")
 
 
 if __name__ == "__main__":

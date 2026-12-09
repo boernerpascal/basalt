@@ -11,10 +11,17 @@ Keys (also on the help page, ?):
   Tab            next page                1..6         jump to a page
   Up / Down      move between rows        Enter        edit a field, pick a row
   Left / Right   cycle a select's options Esc          close an overlay, cancel an edit, clear a message
+  PgUp / PgDn    move a page at a time    f            the log follows again
   p / s / d      profile: pick / save / delete          i / o   import / export a config file
   M / R / F      registered model: pick / register / forget
   g / X          start / stop the server                m         move the panel's port
   w              the endpoint, to open in a browser     q         quit
+
+Look: the page's own, in the terminal's terms. serve/web/app.css states Basalt's tokens and PALETTE below
+carries each one at the 256-colour entry nearest it; the marks are the ones every monospace font a terminal
+runs carries, and no meaning rests on a mark alone -- a warning says "warn", the state says its word, and a
+screen that is not UTF-8 draws plain ASCII instead. The screen's ground is Basalt's own, so its surfaces are
+the design and not an accident of the terminal's theme.
 """
 from __future__ import annotations
 
@@ -42,15 +49,136 @@ GROUP_TITLES = {"model": "Model", "sample": "Generation", "server": "Server",
                 "mem": "Memory and cache", "draft": "Drafting and prompt"}
 PAGE_GROUPS = {"model": ("model",), "generation": ("sample",), "server": ("server",),
                "advanced": ("mem", "draft")}
-PAGE_HINTS = {
-    "overview": "p profile  s save  d delete  i import  o export  M models  R register  F forget  g start  X stop  m port  ? help",
-    "model": "Up/Down move  Enter edit  Left/Right cycle  p profile  s save  g start  X stop  ? help",
-    "generation": "Up/Down move  Enter edit  Left/Right cycle  p profile  s save  g start  X stop  ? help",
-    "server": "Up/Down move  Enter edit  Left/Right cycle  p profile  s save  m port  ? help",
-    "advanced": "Up/Down move  Enter edit  Left/Right cycle  p profile  s save  g start  X stop  ? help",
-    "logs": "Up/Down scroll  f follow  p profile  s save  g start  X stop  ? help",
+# The keys each page answers to, and what the screen keeps when it is too narrow for all of them: the
+# keys that move and the one that lists them all stay, and the page's own actions are what a narrow
+# screen gives up first.
+MOVE = [("Up/Down move", 5), ("Enter edit", 5), ("Left/Right cycle", 5)]
+HELP = [("? help", 4)]
+ACT = [("p profile", 2), ("s save", 2), ("d delete", 2), ("i import", 2), ("o export", 2),
+       ("M models", 2), ("R register", 2), ("F forget", 2), ("g start", 3), ("X stop", 3), ("m port", 2)]
+PAGE_KEYS = {
+    "overview": [("p profile", 3), ("s save", 3), ("d delete", 3), ("i import", 2), ("o export", 2),
+                 ("M models", 3), ("R register", 2), ("F forget", 2), ("g start", 4), ("X stop", 4),
+                 ("m port", 2)] + HELP,
+    "model": MOVE + [("p profile", 2), ("s save", 3), ("g start", 4), ("X stop", 4)] + HELP,
+    "generation": MOVE + [("p profile", 2), ("s save", 3), ("g start", 4), ("X stop", 4)] + HELP,
+    "server": MOVE + [("p profile", 2), ("s save", 3), ("m port", 4)] + HELP,
+    "advanced": MOVE + [("p profile", 2), ("s save", 3), ("g start", 4), ("X stop", 4)] + HELP,
+    "logs": [("Up/Down scroll", 5), ("f follow", 5), ("p profile", 2), ("s save", 3), ("g start", 4),
+             ("X stop", 4)] + HELP,
 }
 
+
+# --- the design: Basalt's own tokens, marks and styles ------------------------------------------
+# serve/web/app.css states the palette in its :root; every colour the terminal wears is one of those
+# tokens, at the entry of the 256-colour palette nearest it. The hex is the source of truth, the number
+# what the terminal draws -- so a change in the page's tokens has one place to be carried here.
+PALETTE = {                        # name: (the token it is, its hex, the nearest 256-colour entry)
+    "ground": ("--basalt-950", "#0E1114", 233),
+    "surface": ("--basalt-900", "#151A1F", 234),
+    "raised": ("--basalt-800", "#1D242B", 235),
+    "line": ("--line", "#262E36", 236),
+    "fg": ("--fg", "#E9ECEE", 255),
+    "fg2": ("--fg-2", "#A7B0B8", 145),
+    "fg3": ("--fg-3", "#7E8993", 245),
+    "accent": ("--accent", "#FF7A3D", 209),
+    "ember": ("--ember", "#F2662B", 202),
+    "olivine": ("--olivine", "#A3B84B", 143),
+    "sulfur": ("--sulfur", "#E9C341", 221),
+    "garnet": ("--garnet", "#D93A5B", 161),
+    "ink": ("the ember button's own text", "#1B0A04", 232),
+}
+IDX_OF = {name: entry[2] for name, entry in PALETTE.items()}
+
+# The marks the screen draws. Every one is in the monospace fonts a terminal is likely to run -- DejaVu
+# Sans Mono, Liberation Mono, Noto Sans Mono all carry these -- because a font without a glyph draws a
+# box or breaks the cell grid. And no meaning rests on a mark alone: the word is always beside it, so a
+# terminal that cannot draw one loses appearance and never function. A screen that is not UTF-8 gets
+# plain ASCII instead, so nothing is ever drawn as a question mark.
+MARKS_UNI = {"rule": "─", "vbar": "│", "tl": "┌", "tr": "┐", "bl": "└", "br": "┘", "bar": "│",
+             "dot": "●", "ring": "○", "full": "█", "empty": "░", "ok": "●", "warn": "▲", "err": "×",
+             "down": "↓", "up": "↑", "dash": "—", "mark": "■", "sep": "·"}
+MARKS_ASCII = {"rule": "-", "vbar": "|", "tl": "+", "tr": "+", "bl": "+", "br": "+", "bar": ">",
+               "dot": "*", "ring": "o", "full": "#", "empty": ".", "ok": "*", "warn": "!", "err": "x",
+               "down": "v", "up": "^", "dash": "--", "mark": "#", "sep": "."}
+
+
+def _marks() -> dict:
+    """The marks this screen draws, for the encoding the screen itself has."""
+    import locale
+    import sys
+    for enc in (getattr(sys.stdout, "encoding", ""), getattr(sys.stdin, "encoding", ""),
+                locale.getpreferredencoding(False)):
+        if enc and "utf" in enc.lower().replace("_", "-"):
+            return MARKS_UNI
+    return MARKS_ASCII
+
+
+MARKS = _marks()
+
+# The styles the screen wears: (the text colour, the ground behind it, whether it is bold). A style with
+# no ground of its own stands on the page's ground, which is Basalt's --basalt-950 -- so the screen keeps
+# its surfaces whatever the terminal's own theme is.
+STYLES: dict[str, tuple] = {
+    "ground": ("fg", "ground", False),      # the page itself: Basalt's --basalt-950 under its --fg
+    "text": ("fg", None, False),            # --fg, the page's own ink
+    "dim": ("fg3", None, False),            # --fg-3: labels, notes, placeholders
+    "head": ("fg2", None, False),           # --fg-2: section headings, worn uppercased
+    "title": ("fg", None, True),            # the wordmark, a page's heading, a card's headline
+    "accent": ("accent", None, True),       # --accent: the current page, what is live
+    "ok": ("olivine", None, False),         # --olivine
+    "warn": ("sulfur", None, False),        # --sulfur
+    "err": ("garnet", None, True),          # --garnet
+    "rule": ("line", None, False),          # --line: hairlines, borders, the crumb's separator
+    "mark": ("ember", None, True),          # --ember: the brand's mark
+    "focus": ("accent", None, True),        # the gutter's bar beside the selected row
+    "label": ("fg2", None, False),          # a field's label
+    "sel": ("fg", "raised", False),         # the selected row: Basalt's selection is a background
+    "surf": ("fg2", "surface", False),      # the strips and the chips, on the surface
+    "surf-dim": ("fg3", "surface", False),
+    "pill": ("fg2", "surface", False),      # the header's state pill
+    "pill-ok": ("olivine", "surface", True),
+    "pill-warn": ("sulfur", "surface", True),
+    "pill-err": ("garnet", "surface", True),
+    "pill-off": ("fg3", "surface", False),
+    "pill-bar": ("accent", "surface", False),
+    "pill-track": ("line", "surface", False),
+    "banner": ("fg2", "surface", False),
+    "banner-ok": ("olivine", "surface", False),
+    "banner-warn": ("sulfur", "surface", False),
+    "banner-err": ("garnet", "surface", False),
+    "card": ("fg", None, True),             # a card's own heading, as the page's .card h2
+    "strip": ("fg2", None, False),          # the launch strip: Basalt's footer, on the page's ground
+    "strip-dim": ("fg3", None, False),
+    "strip-note": ("sulfur", None, False),
+    "ember": ("ink", "ember", True),        # the launch button, as the page's .ctl-btn.ember
+    "danger": ("garnet", None, False),      # and its .ctl-btn.danger
+    "button-off": ("fg3", None, False),
+    "input": ("fg", "surface", False),      # the open text edit, on the surface
+    "bar": ("accent", None, False),         # a progress bar's filled part
+    "bar-off": ("line", None, False),       # and its empty part
+}
+# The selected row keeps every segment's own colour and takes the fill behind it, as the page's selected
+# row does (.mon-row[aria-selected]); so each style a row can wear has a variant on that fill.
+for _name in ("text", "dim", "head", "title", "accent", "ok", "warn", "err", "mark", "label", "focus"):
+    _fg, _bg, _bold = STYLES[_name]
+    STYLES[f"sel::{_name}"] = (_fg, "raised", _bold)
+del _name, _fg, _bg, _bold
+
+# A page's own words, as serve/web/controller.html states them beside each heading.
+PAGE_SUBS = {
+    "model": "Which pack runs, on which cards, at what context",
+    "generation": "Sampling and reasoning, for every request this server answers",
+    "server": "The address Basalt listens on. Loopback by default",
+    "advanced": "Memory, caching, drafting, and what an imported file keeps beyond the form",
+    "logs": "The managed server's output, newest last",
+}
+# The state pill's colour and dot, from the page's .ctl-status
+STATE_PILL = {"ready": ("pill-ok", "ok"), "failed": ("pill-err", "err"), "offline": ("pill-off", "ring"),
+              "loading": ("pill-warn", "warn"), "starting": ("pill-warn", "warn"),
+              "stopping": ("pill-warn", "warn")}
+STATE_STYLE = {"ready": "ok", "failed": "err", "offline": "err", "loading": "warn", "starting": "warn",
+               "stopping": "warn"}
 
 class Tui:
     """The terminal UI's model: one config object the form edits, the panel's state behind it, the keys that
@@ -87,6 +215,11 @@ class Tui:
         self.port_warn_dismissed = False
         self.busy = False
         self.quit_requested = False
+        self.scroll: dict[str, int] = {p: 0 for p in PAGES}   # a long page's top row; 0 opens at the top
+        self._line_of: dict[int, int] = {}       # where the last render put each focus stop, for scrolling
+        self._line_of_page = ""
+        self._label_w_of_page = 0                # the label column the last render used, for a hint's indent
+        self._win = (0, 0)                       # the last render's window: its top row and its rows
         self.lock = threading.Lock()
         self.inbox: queue.Queue = queue.Queue()
         self._stop = threading.Event()
@@ -257,15 +390,47 @@ class Tui:
     def placeholders(self) -> dict:
         return forms.placeholders(self.fields, self.model_info)
 
-    def summary(self) -> str:
+    def state_line(self) -> str:
+        """What the server is doing, in the page's own words -- the sentence its progress bar carries,
+        which is also where a failure's own words are."""
+        st = self.state
+        state = str(st.get("state", "stopped"))
+        pct = (st.get("load") or {}).get("percent")
+        if state == "loading" and isinstance(pct, (int, float)):
+            return f"loading the model: {round(pct)}%"
+        if state == "stopped":
+            return "the server is stopped"
+        if state == "starting":
+            return "starting the server"
+        if state == "stopping":
+            return "stopping the server"
+        if state == "failed":
+            ended = "the server ended"
+            if isinstance(st.get("exit_code"), int):
+                ended += f" (exit status {st['exit_code']})"
+            return f"{ended}: {st['error']}" if st.get("error") else ended
+        if state == "ready":
+            return f"ready (pid {st['pid']})" if st.get("pid") else "ready"
+        return STATE_TEXT.get(state, state)
+
+    def summary_groups(self) -> list:
+        """What the launch strip says, as groups of (text, style) pieces -- the model, the cards, the
+        context and the endpoint -- each with its label dim and its value the page's ink, as the page's
+        own strip does. Kept as groups so a narrow screen can drop the ones Basalt would rather do
+        without, and never cut one of them in half."""
         v = self.values
         model = v.get("model", "").strip()
-        host = v.get("host", "").strip() or "127.0.0.1"
+        host = forms.url_host(v.get("host", "").strip() or "127.0.0.1")
         port = v.get("port", "").strip() or "8080"
-        return (f"model {forms.basename(model) if model else 'none'}   ·   "
-                f"gpu {v.get('gpu', '').strip() or 'default'}   ·   "
-                f"context {v.get('max-context', '').strip() or 'default 8192'} tokens   ·   "
-                f"http://{forms.url_host(host)}:{port}/")
+        ctx = v.get("max-context", "").strip()
+        return [[("model ", "strip-dim"), (forms.basename(model) if model else "none", "strip")],
+                [("gpu ", "strip-dim"), (v.get("gpu", "").strip() or "default", "strip")],
+                [("context ", "strip-dim"), (f"{ctx or 'default 8192'} tokens", "strip")],
+                [("endpoint ", "strip-dim"), (f"http://{host}:{port}/", "strip")]]
+
+    def summary(self) -> str:
+        """The launch strip's summary, as one line of words."""
+        return " · ".join("".join(text for text, _ in group) for group in self.summary_groups())
 
     def _field_of(self, key: str) -> dict | None:
         return next((f for f in self.fields if f["key"] == key), None)
@@ -284,7 +449,7 @@ class Tui:
     # --- profiles ---------------------------------------------------------------------
     def _pick_profile(self) -> None:
         items = [""] + [str(p["name"]) for p in self.profiles]
-        self._picker("profiles  (Enter loads, d deletes, Esc cancels)", items, self._load_profile_choice,
+        self._picker("profiles", items, self._load_profile_choice,
                      allow_delete=True)
 
     def _load_profile_choice(self, i: int) -> None:
@@ -378,8 +543,7 @@ class Tui:
     def _pick_model(self) -> None:
         if not self.models:
             return self._say("err", "none registered yet: register the current settings with R")
-        self._picker("registered models  (Enter loads, Esc cancels)",
-                     [str(m["name"]) for m in self.models], self._load_model_choice)
+        self._picker("registered models", [str(m["name"]) for m in self.models], self._load_model_choice)
 
     def _load_model_choice(self, i: int) -> None:
         items = self.overlay_items()
@@ -614,16 +778,19 @@ class Tui:
         fields of their groups, with the group titles between them."""
         page = page or self.page
         if page == "overview":
+            # the row's label and value are what the frame lays out; the jump's page is where Enter goes
             v = self.values
             return [
-                ("profile", f"Profile:  {self.profile_sel or 'New settings (not saved)'}"),
-                ("models", f"Registered model:  {self.model_sel or '— none registered —'}"),
-                ("jump", ("model", f"GPU:  {v.get('gpu', '').strip() or 'default'}")),
-                ("jump", ("model", f"Context:  {v.get('max-context', '').strip() or 'default 8192'} tokens")),
-                ("jump", ("model", f"Concurrency:  {v.get('max-running', '').strip() or 'the model\u2019s most'}")),
-                ("jump", ("model", f"KV format:  {v.get('kv', '').strip() or 'the model\u2019s'}")),
-                ("jump", ("server", f"Endpoint:  http://{forms.url_host(v.get('host', '').strip() or '127.0.0.1')}"
-                                    f":{v.get('port', '').strip() or '8080'}/")),
+                ("profile", "Profile", self.profile_sel or "New settings (not saved)"),
+                ("models", "Registered model", self.model_sel or "— none registered —"),
+                ("jump", "model", "GPU", v.get("gpu", "").strip() or "default"),
+                ("jump", "model", "Context",
+                 f"{v.get('max-context', '').strip() or 'default 8192'} tokens"),
+                ("jump", "model", "Concurrency", v.get("max-running", "").strip() or "the model\u2019s most"),
+                ("jump", "model", "KV format", v.get("kv", "").strip() or "the model\u2019s"),
+                ("jump", "server", "Endpoint",
+                 f"http://{forms.url_host(v.get('host', '').strip() or '127.0.0.1')}:"
+                 f"{v.get('port', '').strip() or '8080'}/"),
             ]
         if page == "logs":
             return []
@@ -648,6 +815,22 @@ class Tui:
             return
         i = min(max(self.focus[self.page] + delta, 0), len(rows) - 1)
         self.focus[self.page] = i
+        self._keep_in_sight()
+
+    def _keep_in_sight(self) -> None:
+        """A page longer than the screen scrolls under the focused row: the row stays where it can be read,
+        which is the one thing a form must never lose. The map of rows comes from the render before this
+        one, which is the render the reader is looking at."""
+        if self._line_of_page != self.page or not self._win[1]:
+            return
+        line = self._line_of.get(self.focus.get(self.page, 0))
+        top, room = self._win
+        if line is None:
+            return
+        if line < top:
+            self.scroll[self.page] = line
+        elif line >= top + max(1, room):
+            self.scroll[self.page] = line - max(1, room) + 1
 
     def _focused_field(self) -> dict | None:
         rows = self._focus_rows()
@@ -663,6 +846,8 @@ class Tui:
         self.page = name
         self.overlay = None
         self.input_mode = None
+        self.scroll[name] = 0
+        self._line_of, self._line_of_page = {}, ""
         if name == "logs" and self.follow:
             self.log_scroll = max(0, len(self.log_lines))
 
@@ -746,7 +931,7 @@ class Tui:
             elif row[0] == "models":
                 self._pick_model()
             elif row[0] == "jump":
-                self._show_page(row[1][0])
+                self._show_page(row[1])
 
     def _settings_key(self, sym: str) -> None:
         if sym in ("up", "down"):
@@ -759,8 +944,7 @@ class Tui:
         if sym == "enter":
             if f["type"] in ("select", "tri"):
                 values, _ = self._option_values(f)
-                self._picker(f"{f['label']}  (Enter picks, Esc cancels)", values,
-                             lambda i: self._set_field(f, values[i]))
+                self._picker(f["label"], values, lambda i: self._set_field(f, values[i]))
             else:
                 self._prompt(f["label"], self.values.get(f["key"], ""),
                              lambda text, f=f: self._set_field(f, text))
@@ -860,75 +1044,281 @@ class Tui:
         self._spawn(lambda: self._delete_profile_work(name))
 
     # --- the frame: what the terminal shows, as lines of (text, style) segments -------------
+    #
+    # Basalt's page in a terminal: the header's brand and its state pill, the page navigation under it,
+    # the page's own heading, the content in cards under hairline rules, and the launch strip at the
+    # bottom with what it will start, its note, its two buttons, and the keys the screen answers to.
+    # Every colour is a token of serve/web/app.css and every mark a glyph the usual monospace fonts
+    # carry; the layout spends the screen the way the page does -- the important thing first, related
+    # things together, and no box inside another box.
+
+    GUT = 2                              # the screen's gutter, as --gut is the page's
+    OVERVIEW_COLS = 112                  # from this width the overview's cards stand two across
+    FIELD_COLS = 116                     # and the settings' fields two across
+    LABEL_MIN, LABEL_MAX = 14, 30        # the label column's bounds on a settings page
+    FILL_ROOM = 2                        # a selected row's fill reaches a little past its value
+    BAR_CELLS = 10                       # the state pill's loading bar, as the page's .pbar
+    RULE_GAP = 1                         # the cells a rule keeps before the screen's edge
+
     def frame(self, w: int, h: int) -> list:
-        """The whole screen as lines of (text, style) segments. Plain data: a test reads it without a display,
-        and run() is the only thing that turns it into curses calls."""
+        """The whole screen as lines of (text, style) segments. Plain data: a test reads it without a
+        display, and run() is the only thing that turns it into curses calls."""
         if w < 40 or h < 12:
             return [[("the terminal is too small: the panel needs at least 40x12", "err")]]
-        lines: list = []
-        lines.append(self._header_line(w))
-        lines.append(self._nav_line(w))
-        lines.append(self._banner_line(w, self.port_warning if not self.port_warn_dismissed else "", "warn", "!"))
-        kind, text = self.message if self.message else ("", "")
-        lines.append(self._banner_line(w, text, kind, ">"))
+        head = self._header_lines(w)
+        banners = self._banner_lines(w)
         bottom = self._bottom_lines(w)
-        self._content_h = max(1, h - 4 - len(bottom))
-        lines.extend(self._content_lines(w, self._content_h))
-        lines.extend(bottom)
+        self._content_h = max(1, h - len(head) - len(banners) - len(bottom))
+        content = self._content_lines(w, self._content_h)
+        # the content is padded to the room it was given, so the footer never moves: a short page leaves
+        # its air above the strip, where the page's own cards leave theirs
+        content += [[]] * (self._content_h - len(content))
+        lines = head + banners + content + bottom
         if self.overlay is not None:
             self._draw_overlay(lines, w, h)
         while len(lines) < h:
             lines.append([])
         return lines[:h]
 
-    def _bottom_lines(self, w: int) -> list:
-        """The rows under the content: the summary with its note, the hint line, and the input when one is
-        open. The note takes a row of its own when the summary and it do not fit side by side."""
-        bottom: list = []
-        summary, notes = self.summary(), self.notes()
-        note_style = "warn" if "changed" in notes else "dim"
-        if notes and len(summary) + 3 + len(notes) <= w - 2:
-            bottom.append(self._clip([(f" {summary}", "dim"), (f"   {notes}", note_style)], w))
-        else:
-            bottom.append(self._clip([(f" {summary}", "dim")], w))
-            if notes:
-                bottom.append(self._clip([(f" {notes}", note_style)], w))
-        bottom.append(self._hint_line(w))
-        if self.input_mode is not None:
-            bottom.append(self._input_line(w))
-        return bottom
+    # --- the pieces a row is built from ---------------------------------------------------
+    @staticmethod
+    def _wide(segs: list) -> int:
+        """How many cells a row's segments take."""
+        return sum(len(text) for text, _ in segs)
+
+    @staticmethod
+    def _filled(segs: list, width: int) -> list:
+        """The selected row: Basalt's selection is a background, not a new colour, so the row keeps its
+        own text colours, takes basalt-800 behind it, and is padded to `width` so the fill has an edge."""
+        out = [(text, f"sel::{style}" if f"sel::{style}" in STYLES else style) for text, style in segs]
+        room = width - Tui._wide(out)
+        if room > 0:
+            out.append((" " * room, "sel::text"))
+        return out
+
+    def _row(self, w: int, left: list, right: list | None = None, gap: int = 3, fill: int = 0) -> list:
+        """One row: `left` from the gutter, `right` against the right edge, the right left out whole when
+        the row is too short for it. `fill` gives a selected row its background, to that many cells. The
+        row never reaches past `w`, so a card's line cannot run into the card beside it."""
+        segs = self._filled(left, fill) if fill else list(left)
+        used = self._wide(segs)
+        if right and used + gap + self._wide(right) <= w - 1:
+            segs = segs + [(" " * (w - 1 - used - self._wide(right)), "text")] + list(right)
+        elif used > w:
+            cut: list = []
+            room = w
+            for text, style in segs:
+                if room <= 0:
+                    break
+                take = text[:room]
+                cut.append((take, style))
+                room -= len(take)
+            segs = cut
+        return segs or [("", "text")]
+
+    def _groups(self, w: int, left: list, groups: list, gap: int = 3, priority: list | None = None) -> list:
+        """One row: `left` from the gutter, then the groups pushed against the right edge in the order
+        they are given. When the row is too short for all of them, `priority` says which go -- the lowest
+        first, and the last group when none is given -- so what the screen must carry is never the one
+        that leaves."""
+        room = w - 1 - self._wide(left)
+        keep = list(range(len(groups)))
+
+        def fits(kept: list) -> bool:
+            return sum(self._wide(groups[i]) for i in kept) + gap * max(0, len(kept) - 1) <= room
+
+        for i in (sorted(priority) if priority else list(range(len(groups) - 1, -1, -1))):
+            if fits(keep) or i not in keep:
+                break
+            keep = [k for k in keep if k != i]
+        if not keep:
+            return left or [("", "text")]
+        segs = list(left) + [(" " * max(1, room - sum(self._wide(groups[i]) for i in keep)
+                                          - gap * (len(keep) - 1)), "text")]
+        for n, i in enumerate(keep):
+            if n:
+                segs.append((" " * gap, "text"))
+            segs.extend(groups[i])
+        return segs
+
+    def _indented(self, text: str, style: str, indent: int = 0) -> list:
+        """A row of one run of words, at the screen's gutter and an optional indent."""
+        return [(" " * (self.GUT + indent), "text"), (text, style)]
+
+    def _focused(self, i: int) -> bool:
+        """Whether the screen's focus stands on row `i` of the page it shows."""
+        return self.page != "logs" and i == min(self.focus.get(self.page, 0),
+                                                max(0, len(self._focus_rows()) - 1))
+
+    # --- the header: the brand, the state pill, the panel's port ---------------------------
+    def _header_lines(self, w: int) -> list:
+        return [self._header_line(w)] + self._nav_lines(w)
 
     def _header_line(self, w: int) -> list:
-        st = self.state.get("state", "stopped")
-        state_style = {"ready": "ok", "failed": "err", "offline": "err",
-                       "loading": "warn", "starting": "warn", "stopping": "warn"}.get(st, "dim")
-        segs = [(" Basalt", "accent"), (" / Controller", "title"), ("  (terminal)", "dim"), ("   ", "text")]
-        segs.append((STATE_TEXT.get(st, st), state_style))
-        ep = self.state.get("endpoint")
-        if ep and st in ("loading", "ready"):
-            segs.append((f"   API: {ep}v1", "dim"))
-        segs.append((f"   panel:{self.panel_port}", "dim"))
-        if self.busy:
-            segs.append(("   [working]", "warn"))
-        return self._clip(segs, w)
+        """The header: Basalt's brand, the crumb to this page, and at the edge the state pill, the
+        endpoint it serves and the panel's own port."""
+        left = [(" ", "text"), (MARKS["mark"], "mark"), (" ", "text"), ("Basalt", "title"),
+                (" / ", "rule"), ("Controller", "head")]
+        state = self.state.get("state", "stopped")
+        groups = [self._state_pill(w, state)]
+        if self.state.get("endpoint") and state in ("loading", "ready"):
+            groups.append([(str(self.state["endpoint"]).rstrip("/"), "surf-dim")])
+        groups.append([("panel ", "surf-dim"), (str(self.panel_port), "surf")])
+        return self._groups(w, left, groups, priority=[3, 1, 2])
 
-    def _nav_line(self, w: int) -> list:
-        segs = []
-        for i, p in enumerate(PAGES, 1):
-            mark = f"[{i} {PAGE_TITLES[p]}]"
-            if p == self.page:
-                segs.append((mark, "accent"))
-            else:
-                segs.append((mark, "dim"))
-            segs.append((" ", "text"))
-        return self._clip(segs, w)
+    def _state_pill(self, w: int, state: str) -> list:
+        """The state pill: Basalt's dot and its word on the surface, with the loading bar while the server
+        is on its way up. The word carries the meaning and the dot only says which colour it wears."""
+        style, dot = STATE_PILL.get(state, ("pill", "ring"))
+        segs = [(" ", "pill"), (MARKS[dot], style), (" ", style), (STATE_TEXT.get(state, state), style)]
+        if state == "loading" and w >= 40 + self.BAR_CELLS * 3:
+            pct = (self.state.get("load") or {}).get("percent")
+            if isinstance(pct, (int, float)):
+                filled = max(0, min(self.BAR_CELLS, round(pct / 100 * self.BAR_CELLS)))
+                segs += [(" ", style), (f"{round(pct)}%", style), (" ", style),
+                         (MARKS["full"] * filled, "pill-bar"),
+                         (MARKS["empty"] * (self.BAR_CELLS - filled), "pill-track")]
+        segs.append((" ", "pill"))
+        return segs
 
-    def _banner_line(self, w: int, text: str, kind: str, mark: str) -> list:
-        if not text:
-            return []
-        style = {"ok": "ok", "warn": "warn", "err": "err"}.get(kind, "text")
-        return self._clip([(f"{mark} {text}", style)], w)
+    def _nav_lines(self, w: int) -> list:
+        """The page navigation: the current page wears the ember inset Basalt draws beside it and its
+        colour, and the rule after the last item is the tab bar's own border, run to the screen's edge. A
+        screen too narrow for all six keeps them on a further row rather than dropping the last pages."""
+        gap = "  " if w >= 90 else " "
+        items: list = []
+        for i, page in enumerate(PAGES, 1):
+            current = page == self.page
+            items.append([(MARKS["bar"] if current else " ", "focus" if current else "text"),
+                          (str(i), "dim"), (f" {PAGE_TITLES[page]}", "accent" if current else "head")])
+        lines: list = []
+        row: list = [(" ", "text")]
+        width = self._wide(row)
+        for n, item in enumerate(items):
+            need = self._wide(item) + (len(gap) if n else 0)
+            if n and width + need > w - self.RULE_GAP:
+                lines.append(row)
+                row, width = [(" ", "text")], 1
+            if n:
+                row.append((gap, "text"))
+            row.extend(item)
+            width += need
+        room = w - self.RULE_GAP - self._wide(row)
+        if room > 0:
+            row.append((MARKS["rule"] * room, "rule"))
+        lines.append(row)
+        return lines
 
+    # --- the banners: what the panel and Basalt answered ----------------------------------
+    def _banner_lines(self, w: int) -> list:
+        """Above every page: the port warning and the last thing the panel or Basalt said, each as one of
+        the page's banners -- its mark, its words, and the key that clears it."""
+        lines: list = []
+        if self.port_warning and not self.port_warn_dismissed:
+            lines.append(self._banner_line(w, "warn", self.port_warning))
+        kind, text = self.message if self.message else ("", "")
+        if text:
+            lines.append(self._banner_line(w, kind, text))
+        return lines
+
+    def _banner_line(self, w: int, kind: str, text: str) -> list:
+        marks = {"ok": "ok", "warn": "warn", "err": "err"}
+        mark = MARKS[marks.get(kind, "dot")]
+        style = {"ok": "banner-ok", "warn": "banner-warn", "err": "banner-err"}.get(kind, "banner")
+        left = [(" ", "text"), (mark, style), (" ", style), (text, style)]
+        return self._row(w, left, [("Esc clears", "surf-dim")])
+
+    # --- the bottom: Basalt's launch strip, and the keys ----------------------------------
+    def _bottom_lines(self, w: int) -> list:
+        """What sits under the content: the open edit when there is one, then the footer -- its hairline,
+        the launch strip with what it will start, its note and its two buttons, and the line of keys."""
+        bottom: list = []
+        if self.input_mode is not None:
+            bottom.append(self._input_line(w))
+        bottom.append([(MARKS["rule"] * max(0, w), "rule")])
+        bottom += self._strip_lines(w)
+        bottom.append(self._hint_line(w))
+        return bottom
+
+    def _strip_lines(self, w: int) -> list:
+        """Basalt's launch strip: the model, the cards, the context and the endpoint it will start with,
+        its note, and Start and Stop -- the one that can act wears its own colour, the other rests. The
+        note sits between the summary and the buttons, as the page puts it; a note too long for that takes
+        a row of its own rather than pushing the summary off the screen."""
+        running = self.state.get("state", "stopped") in RUNNING_STATES
+        buttons = [(" Start ", "ember" if not running else "button-off"), (" ", "strip"),
+                   (" Stop ", "danger" if running else "button-off")]
+        note = self.notes()
+        sep = f" {MARKS['sep']} "
+        # the room the summary has, with the note's own taken out of it when the screen has room for both
+        spare = w - 1 - self.GUT - 2 - self._wide(buttons)
+        budget = max(20, spare - (len(note) + 2 if note else 0))
+        left = [(" ", "text")] + self._fit_groups(budget, self.summary_groups(), [5, 4, 3, 2], sep)
+        strip = self._groups(w, left + ([("  ", "text"), (note, "strip-note")] if note else []),
+                             [buttons], gap=2)
+        if note and self._wide(strip) > w - 1:
+            return [self._groups(w, left, [buttons], gap=2)] + self._wrapped(w, note,
+                                                                             "strip-note", 1)
+        return [strip]
+
+    def _fit_groups(self, budget: int, groups: list, priority: list, sep: str) -> list:
+        """The groups that fit in `budget` cells, in the order they were given: the higher-priority ones
+        get the room first, and what does not fit is left out whole rather than cut mid-word."""
+        keep: list = []
+        room = budget
+        for i in sorted(range(len(groups)), key=lambda i: -priority[i]):
+            need = self._wide(groups[i]) + (len(sep) if keep else 0)
+            if keep and room < need:
+                continue
+            keep.append(i)
+            room -= need
+        segs: list = []
+        for i in sorted(keep):
+            if segs:
+                segs.append((sep, "strip-dim"))
+            segs.extend(groups[i])
+        return segs or [("", "strip")]
+
+    def _hint_line(self, w: int) -> list:
+        """The bottom line: the keys the screen answers to, always -- a field's own words sit under the
+        field, where the page puts them, so the keys never give up their place."""
+        keys = PAGE_KEYS.get(self.page, [])
+        return self._row(w, [(" ", "text")] + self._fit_groups(
+            w - self.GUT - 1, [[(text, "dim")] for text, _ in keys], [rank for _text, rank in keys], "  "))
+
+    def _input_field(self, w: int) -> tuple:
+        """(the words the open edit shows, the caret's column inside them, the room it has). A caret past
+        the field's own width takes the words with it, as an input's does: the character being edited is
+        the one under the caret, whatever its length."""
+        im = self.input_mode or {}
+        text, pos = str(im.get("text", "")), int(im.get("pos", 0))
+        room = max(10, min(w - self.GUT - len(str(im.get("title", ""))) - 8, 56))
+        # the window shows the caret's own character at its last column when the words are longer than
+        # the field, and the caret is always inside the field it sits in
+        start = max(0, pos - (room - 1))
+        return text[start:start + room], pos - start, room
+
+    def _input_line(self, w: int) -> list:
+        """The open text edit: what is asked for, then the words so far on the surface, in a field the
+        cursor sits in."""
+        im = self.input_mode or {}
+        title = str(im.get("title", ""))
+        shown, _caret, room = self._input_field(w)
+        return [(" ", "text"), (title, "dim"), ("  ", "text"), (MARKS["bar"], "focus"),
+                (shown + " " * max(0, room - len(shown)), "input")]
+
+    def input_cursor(self, w: int, h: int):
+        """Where the terminal's cursor belongs: on the character the edit's caret stands on, or nowhere --
+        the screen has no other place for it. The edit is the first row under the content, so its own row
+        is the screen's height less the rows that follow it."""
+        if self.input_mode is None:
+            return None
+        title = str(self.input_mode.get("title", ""))
+        _shown, caret, _room = self._input_field(w)
+        y = max(0, h - len(self._bottom_lines(w)))
+        return max(0, min(w - 2, 1 + len(title) + 2 + 1 + caret)), y
+
+    # --- the content of each page ----------------------------------------------------------
     def _content_lines(self, w: int, h: int) -> list:
         if self.page == "overview":
             return self._overview_content(w, h)
@@ -936,242 +1326,505 @@ class Tui:
             return self._logs_content(w, h)
         return self._settings_content(w, h)
 
-    def _clip(self, segs: list, w: int) -> list:
-        """One line's segments, cut to the screen's width."""
-        out: list = []
-        room = w - 1
-        for text, style in segs:
-            if room <= 0:
-                break
-            cut = text[:room]
-            out.append((cut, style))
-            room -= len(cut)
-        return out or [("", "text")]
+    def _page_head(self, w: int, title: str, sub: str) -> list:
+        """A page's heading and its own words beside it, as the page's .page-head does."""
+        return self._row(w, [(" ", "text"), (title, "title"), ("   ", "text"), (sub, "dim")])
 
-    def _focused(self, i: int) -> bool:
-        return self.page != "logs" and i == min(self.focus.get(self.page, 0), max(0, len(self._focus_rows()) - 1))
+    def _card_sub(self, text: str) -> list:
+        """A card's own words under its heading, folded to the column it stands in."""
+        return self._wrapped(self._col_w, text, "dim", 1)
+
+    def _section(self, w: int, title: str, note: str = "", micro: bool = False) -> list:
+        """A card's heading, in the two the page uses: the card's own -- sentence case, the page's ink --
+        and the micro-label over a group of rows, uppercased and dim. Its note sits at the right edge."""
+        text = str(title) if micro else str(title)
+        style = "head" if micro else "card"
+        if micro:
+            text = text.upper()
+        return self._row(w, [(" ", "text"), (text, style)], [(note, "dim")] if note else None)
+
+    def _blank(self) -> list:
+        return []
 
     def _overview_content(self, w: int, h: int) -> list:
-        lines: list = []
+        """The overview: the page's four cards -- what it edits, the pack, what Basalt will be started
+        with, and the server's state with its last words. Two across from OVERVIEW_COLS, as the page's
+        own grid puts them; one below that, so a narrow screen keeps one thing under another."""
         rows = self._focus_rows()
-        v = self.values
         info = self.model_info or {}
-        # the profile and the registry, then the pack, then the configuration, then the state
-        focus_i = 0
-        for label, payload in (("profile", None), ("models", None)):
-            row = rows[focus_i] if focus_i < len(rows) else (label, "")
-            text = row[1]
-            style = "sel" if self._focused(focus_i) else "text"
-            lines.append(self._clip([(f" {text}", style)], w))
-            focus_i += 1
-        lines.append(self._clip([(" Model", "header")], w))
-        name = info.get("name") or (forms.basename(v.get("model", "").strip())
-                                    if v.get("model", "").strip() else "no model yet")
-        lines.append(self._clip([(f"  {name}", "title")], w))
+        sep = MARKS["sep"]
+        cols = 2 if w >= self.OVERVIEW_COLS else 1
+        self._col_w = max(24, (w - self.GUT - 4 * (cols - 1)) // cols)
+
+        def cell(i):
+            """(the label, the value) of a row, whichever kind of row it is."""
+            row = rows[i] if i < len(rows) else ("", "", "", "")
+            return (row[1], row[2]) if row[0] in ("profile", "models") else (row[2], row[3])
+
+        def named(i, value):
+            """One of the page's label-value rows: the label dim, the value the page's ink, and the
+            selection behind the row when the focus stands on it."""
+            label = cell(i)[0]
+            focused = self._focused(i)
+            segs = [(MARKS["bar"] if focused else " ", "focus" if focused else "text"),
+                    (f"{label}:", "sel::dim" if focused else "dim"), ("  ", "text"),
+                    (value, "sel::text" if focused else "text")]
+            return self._row(self._col_w, segs, fill=self.GUT + 1 + len(label) + 2 + len(value) + 1
+                             if focused else 0)
+
+        def keys(*words):
+            """The card's own actions, where the page puts its buttons: the keys that act on it."""
+            return self._row(self._col_w, self._indented(f" {(' ' + sep + ' ').join(words)}", "dim", 1))
+
+        # what this page edits
+        profile = [self._section(self._col_w, "Profile")] + self._card_sub(
+            "Which config this page edits, and where it is kept.") + [
+                   named(0, cell(0)[1]),
+                   self._row(self._col_w, [(MARKS["bar"] if False else " ", "text"),
+                                           ("Name:", "dim"), ("  ", "text"),
+                                           (self.name_entry or MARKS["dash"], "text")]),
+                   keys("p pick", "s save", "d delete", "i import", "o export")]
+
+        # the pack, in the page's own words
+        model = self.values.get("model", "").strip()
+        pack = [self._section(self._col_w, "Model"), named(1, cell(1)[1]),
+                self._row(self._col_w, self._indented(
+                    info.get("name") or (forms.basename(model) if model else "no model yet"), "title", 1))]
+        if model:
+            pack.append(self._row(self._col_w, self._indented(model, "dim", 1)))
         chips: list = []
         if info.get("error"):
             chips.append((str(info["error"]), "err"))
         elif info.get("exists"):
             if info.get("arch"):
-                chips.append((str(info["arch"]), "dim"))
+                chips.append((str(info["arch"]), "surf"))
             if info.get("size"):
-                chips.append((f"{info['size'] / 1024 ** 3:.1f} GiB", "dim"))
+                chips.append((f"{info['size'] / 1024 ** 3:.1f} GiB", "surf"))
             if (info.get("vision") or {}).get("projector"):
                 chips.append(("vision projector", "ok"))
         if chips:
-            segs = [("  ", "text")]
+            segs = [(" " * (self.GUT + 1), "text")]
             for i, (text, style) in enumerate(chips):
                 if i:
-                    segs.append((" · ", "dim"))
-                segs.append((text, style))
-            lines.append(self._clip(segs, w))
-        path = v.get("model", "").strip()
-        if path:
-            lines.append(self._clip([(f"  {path}", "dim")], w))
-        lines.append(self._clip([(" Configuration", "header")], w))
-        for _ in range(5):                       # the five jumping rows, as the overview draws them
-            if focus_i >= len(rows):
-                break
-            row = rows[focus_i]
-            text = row[1][1] if row[0] == "jump" else row[1]
-            style = "sel" if self._focused(focus_i) else "text"
-            lines.append(self._clip([(f"  {text}", style)], w))
-            focus_i += 1
-        lines.append(self._clip([(" Status", "header")], w))
-        st = self.state
-        state = st.get("state", "stopped")
-        state_style = {"ready": "ok", "failed": "err", "offline": "err",
-                       "loading": "warn", "starting": "warn", "stopping": "warn"}.get(state, "dim")
-        segs = [(f"  {STATE_TEXT.get(state, state)}", state_style)]
-        if state == "loading" and isinstance((st.get("load") or {}).get("percent"), (int, float)):
-            segs.append((f"  loading the model: {round(st['load']['percent'])}%", "warn"))
-        elif st.get("pid"):
-            segs.append((f"  pid {st['pid']}", "dim"))
-        if state == "failed" and st.get("error"):
-            segs.append((f"  {st['error']}", "err"))
-        lines.append(self._clip(segs, w))
-        if self.recent:
-            lines.append(self._clip([(" Recent activity", "header")], w))
-            for e in self.recent[-6:][::-1]:
-                stamp = time.strftime("%H:%M:%S", time.localtime(e.get("t", 0)))
-                style = {"warn": "warn", "err": "err"}.get(e.get("lvl"), "dim")
-                lines.append(self._clip([(f"  {stamp}  {e.get('msg', '')}", style)], w))
-        return lines[:h]
+                    segs.append((f" {sep} ", "dim"))
+                segs.append((f" {text} ", style))
+            pack.append(self._row(self._col_w, segs))
+        pack.append(keys("M pick", "R register", "F forget"))
+
+        # what Basalt will be started with; each row jumps to its section like the page's edit buttons
+        width = max([len(cell(i)[0]) for i in range(2, len(rows))] or [8])
+        config = [self._section(self._col_w, "This configuration")] + self._card_sub(
+            "What Basalt will be started with. Each row jumps to its section.")
+        for i in range(2, len(rows)):
+            label, value = cell(i)
+            focused = self._focused(i)
+            segs = [(MARKS["bar"] if focused else " ", "focus" if focused else "text"),
+                    (f"{label}:", "sel::dim" if focused else "dim"),
+                    (" " * (width - len(label) + 3), "text"),
+                    (value, "sel::text" if focused else "text")]
+            config.append(self._row(self._col_w, segs,
+                                    fill=self.GUT + 1 + width + 3 + len(value) + 1 if focused else 0))
+
+        # the server, and its last words
+        state = self.state.get("state", "stopped")
+        mark = STATE_PILL.get(state, ("pill", "ring"))[1]
+        segs = self._indented(f"{MARKS[mark]}  {STATE_TEXT.get(state, state)}", STATE_STYLE.get(state, "dim"), 1)
+        status = [self._section(self._col_w, "Status"), self._row(self._col_w, segs)]
+        words = self.state_line()
+        status += self._wrapped(self._col_w, words, "err" if state == "failed" else "dim", 1)
+
+        cards = [profile, pack, config, status]
+        # where each focus stop stands inside its card, so the page can scroll to it
+        stops = {0: (0, 1), 1: (1, 1)}
+        for k, i in enumerate(range(2, len(rows))):
+            stops[i] = (2, 2 + k)
+        placed: list = []
+        base: dict = {}
+        for i in range(0, len(cards), cols):
+            row = cards[i:i + cols]
+            if placed:
+                placed.append(self._blank())
+            height = max(len(card) for card in row)
+            for x, card in enumerate(row):
+                base[i + x] = len(placed)
+            for y in range(height):
+                segs = []
+                for x, card in enumerate(row):
+                    if x:
+                        segs.append((" " * 4, "text"))
+                    body = card[y] if y < len(card) else []
+                    segs.extend(body)
+                    room = self._col_w - self._wide(body)
+                    if room > 0:
+                        segs.append((" " * room, "text"))
+                placed.append(segs)
+        self._line_of = {stop: base.get(card, 0) + y for stop, (card, y) in stops.items()}
+        self._line_of_page = self.page
+
+        # the server's last words, across the whole screen: the room the cards leave, and a log line is
+        # long, so they read better whole than in half a card
+        placed.append(self._blank())
+        room = h - len(placed) - 2
+        shown = max(1, min(len(self.recent), room)) if self.recent else 1
+        placed.append(self._section(w, "Recent activity",
+                                    f"{min(len(self.recent), shown)} of {len(self.recent)}"
+                                    if self.recent else "", micro=True))
+        if not self.recent:
+            placed.append(self._row(w, self._indented("no output yet", "dim", 1)))
+        for entry in self.recent[-shown:][::-1]:
+            stamp = time.strftime("%H:%M:%S", time.localtime(entry.get("t", 0)))
+            level = {"warn": "warn", "err": "err"}.get(entry.get("lvl"), "dim")
+            placed.append(self._row(w, [(" " * (self.GUT + 1), "text"), (stamp, "dim"), ("  ", "text"),
+                                        (str(entry.get("msg", "")), level)]))
+        return self._window(w, h, placed)
 
     def _settings_content(self, w: int, h: int) -> list:
-        lines: list = []
+        """A settings page: its heading, then the fields of its groups in a grid -- the label in the label
+        column, the value beside it, Basalt's placeholder standing where the value is Basalt's own
+        default. Two fields across from FIELD_COLS, as the page's .ctl-grid puts them, the model file's
+        path on a row of its own; the focused field's hint sits under it, where the page puts it. A page
+        longer than the screen scrolls, and keeps the focused row in sight."""
         rows = self.page_rows()
-        warn = self.warnings()
-        focus_i = 0
+        warnings = self.warnings()
+        placeholders = self.placeholders()
+        fields = [row[1] for row in rows if row[0] == "field"]
+        kept = forms.kept_entries(self.base or {}, self.fields)
+        cols = 2 if w >= self.FIELD_COLS and len(fields) >= 4 else 1
+        cell_w = (w - self.GUT - 4 * (cols - 1)) // cols
+        label_w = min(self.LABEL_MAX, max([len(self._label_text(f)) for f in fields] or [10]) + 2,
+                      max(self.LABEL_MIN, cell_w - 16))
+        built: list = [self._page_head(w, PAGE_TITLES[self.page], PAGE_SUBS[self.page]), self._blank()]
+        self._line_of, self._line_of_page = {}, self.page
+        # what the page is made of, in its own order: the groups' fields, and what an imported file keeps
+        # beyond them. A page of one group names no group: its fields follow its heading directly.
+        blocks: list = []
         for kind, payload in rows:
             if kind == "header":
-                lines.append(self._clip([(f" {payload}", "header")], w))
-                continue
-            if kind == "kept":
-                kept = forms.kept_entries(self.base or {}, self.fields)
-                if not kept:
-                    lines.append(self._clip([("  (the imported file keeps nothing beyond the form)", "dim")], w))
-                for entry in kept:
-                    lines.append(self._clip([(f"  {entry}", "dim")], w))
-                continue
-            f = payload
-            foc = self._focused(focus_i)
-            value = self.values.get(f["key"], "")
-            ph = self.placeholders().get(f["key"], "")
-            unit = f" ({f['unit']})" if f.get("unit") else ""
-            if f["type"] in ("select", "tri"):
-                labels = {v: t for v, t in f["options"]}
-                shown = labels.get(value, f"{value} (kept from the file)" if value else "")
-                shown = shown or (f["options"][0][1] if f["options"] else "")
-            elif value:
-                shown = value
+                blocks.append({"title": payload, "fields": []})
+            elif kind == "kept":
+                blocks.append({"kept": payload})
             else:
-                shown = ph or "—"
-            # the label wears the field's warning, so what Basalt will refuse stays visible without focus
-            field_warn = warn.get(f["key"])
-            label_style = "sel" if foc else (field_warn[0] if field_warn else "text")
-            value_style = "dim" if (not value and f["type"] not in ("select", "tri")) else ("sel" if foc else "text")
-            lines.append(self._clip([(f"{f['label']}{unit}: ", label_style), (shown, value_style)], w))
-            focus_i += 1
-        return lines[:h]
+                if not blocks or "kept" in blocks[-1]:
+                    blocks.append({"title": None, "fields": []})
+                blocks[-1]["fields"].append(payload)
+        grouped = len(PAGE_GROUPS[self.page]) > 1
+        stop = 0
+        for block in blocks:
+            if block.get("title") is not None and grouped:
+                built.append(self._blank())
+                built.append(self._section(w, block["title"], micro=True))
+            if "kept" in block:
+                if not kept:
+                    built.append(self._row(w, self._indented("nothing beyond the form's own fields", "dim", 1)))
+                for entry in kept:
+                    built.append(self._row(w, self._indented(entry, "dim", 1)))
+                continue
+            page_fields = block["fields"]
+            i = 0
+            while i < len(page_fields):
+                # a wide field -- the model file's path -- takes a row of its own; the rest go two across
+                take = 1 if (cols == 1 or page_fields[i].get("wide")) else min(2, len(page_fields) - i)
+                chosen = [(stop + i + j, page_fields[i + j]) for j in range(take)]
+                # a wide field -- the model file's path -- and a page of one field take the screen's whole
+                # width; two across, each takes its own column and no more
+                span = w - self.GUT if (cols == 1 or page_fields[i].get("wide")) else cell_w
+                segs: list = []
+                for x, (index, field) in enumerate(chosen):
+                    if x:
+                        segs.append((" " * 4, "text"))
+                    row = self._field_row(span, label_w, field, warnings, placeholders, index)
+                    room = span - self._wide(row)
+                    if room > 0:
+                        row = row + [(" " * room, "text")]
+                    segs.extend(row)
+                    self._line_of[index] = len(built)
+                built.append(segs)
+                self._label_w_of_page = label_w
+                for index, field in chosen:
+                    built.extend(self._hint_of(w, index, field, warnings))
+                i += take
+            stop += len(page_fields)
+        if self.page == "model" and (self.models or not kept):
+            # the page's own card for the registry: what is registered, and the keys that act on it
+            built.append(self._blank())
+            built.append(self._section(w, "Registered models"))
+            built += self._wrapped(w, "Store the pack you point at below under a name, with the settings "
+                                      "this form now holds.", "dim", 1)
+            for model in self.models:
+                name = str(model.get("name", ""))
+                mark = MARKS["bar"] if name == self.model_sel else " "
+                chosen = name == self.model_sel
+                segs = [(" ", "text"), (mark, "focus" if chosen else "text"), (" ", "text"),
+                        (name, "sel::text" if chosen else "text")]
+                built.append(self._row(w, segs, fill=self.GUT + 3 + len(name) + self.FILL_ROOM
+                                       if chosen else 0))
+            built.append(self._row(w, self._indented(
+                f" {MARKS['sep']} ".join(("M pick", "R register", "F forget")), "dim", 1)))
+        return self._window(w, h, built)
+
+    def _field_row(self, width: int, label_w: int, field: dict, warnings: dict, placeholders: dict,
+                   stop: int) -> list:
+        """One field's row, `width` cells wide: the gutter, the focus bar, the label -- wearing the field's
+        warning, so what Basalt will refuse stays visible without the focus -- then the value, or Basalt's
+        placeholder in its place."""
+        focused = self._focused(stop)
+        value = self.values.get(field["key"], "")
+        label = str(field["label"]) + (f" ({field['unit']})" if field.get("unit") else "")
+        if field["type"] in ("select", "tri"):
+            labels = {v: t for v, t in field["options"]}
+            shown = labels.get(value, f"{value} (kept from the file)" if value else "")
+            shown = shown or (field["options"][0][1] if field["options"] else "")
+            value_style = "dim" if not value else "text"
+        elif value:
+            shown, value_style = value, "text"
+        else:
+            shown = placeholders.get(field["key"], "") or MARKS["dash"]
+            value_style = "dim"
+        warning = warnings.get(field["key"])
+        label_style = warning[0] if warning else "label"
+        if focused and f"sel::{label_style}" in STYLES:
+            label_style = f"sel::{label_style}"
+        value_room = max(0, width - 2 - label_w - 1)
+        # the selection is a block of one shape on the page: the gutter, the bar, the label column and the
+        # value column's far edge, so the fills down a column all have the same edge
+        fill = (2 + label_w + 1 + value_room + self.FILL_ROOM) if focused else 0
+        segs = [(" ", "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
+                (label[:label_w], label_style),
+                (" " * max(1, label_w - len(label) + 1), "text"),
+                (shown[:value_room], value_style)]
+        return self._row(width, segs, fill=fill)
+
+    def _hint_of(self, w: int, stop: int, field: dict, warnings: dict, indent: int = 1) -> list:
+        """The focused field's own words, under it and under its value: Basalt's hint, or the warning it
+        wears when the field is one Basalt would refuse. A long one wraps, as the page's does."""
+        if not self._focused(stop):
+            return []
+        warning = warnings.get(field["key"])
+        text, style = (warning[1], warning[0]) if warning else (str(field.get("hint", "")), "dim")
+        return self._wrapped(w, text, style, indent + self._label_w_of_page)
+
+    @staticmethod
+    def _label_text(field: dict) -> str:
+        """A field's label as the screen writes it: its name, and its unit beside it."""
+        return str(field["label"]) + (f" ({field['unit']})" if field.get("unit") else "")
+
+    def _folded(self, w: int, text: str, indent: int) -> list:
+        """One sentence folded to the room it has, as plain lines: Basalt's hints are whole sentences and
+        a log line is a whole line, and cutting either at the screen's edge cuts the part that mattered."""
+        lines: list = []
+        room = max(20, w - self.GUT - indent - 1)
+        line = ""
+        for word in str(text).split():
+            if line and len(line) + 1 + len(word) > room:
+                lines.append(line)
+                line = word
+            else:
+                line = f"{line} {word}".strip()
+        return lines + ([line] if line else [])
+
+    def _wrapped(self, w: int, text: str, style: str, indent: int) -> list:
+        """One sentence, folded, each line indented to `indent` and wearing `style`."""
+        return [self._row(w, self._indented(line, style, indent)) for line in self._folded(w, text, indent)]
 
     def _logs_content(self, w: int, h: int) -> list:
+        """The log: the page's own grid -- the time, the source, the words -- newest last, following the
+        server like a terminal until it is scrolled back, and the engine and the profiles pinned under it.
+        A line longer than the screen is folded rather than cut: a log that hides its own ending is not a
+        log. The words keep the line's colour, and a warning or an error says so in words too, so the
+        screen never depends on colour alone."""
+        sep = f" {MARKS['sep']} "
+        follow = (f"following{sep}f follows again" if self.follow
+                  else f"scrolled back{sep}f follows again")
+        head = [self._row(w, [(" ", "text"), (PAGE_TITLES["logs"], "title"), ("   ", "text"),
+                              (PAGE_SUBS["logs"], "dim")],
+                          [(f"{len(self.log_lines)} lines   {follow}", "accent" if self.follow else "dim")]),
+                self._blank()]
+        indent = 1 + 8 + 2 + 12 + 2                       # the time, the gap and the source's column
+        rows: list = []
+        for entry in self.log_lines:
+            stamp = time.strftime("%H:%M:%S", time.localtime(entry.get("t", 0)))
+            level = entry.get("lvl")
+            words = str(entry.get("msg", ""))
+            style = {"warn": "warn", "err": "err"}.get(level, "dim")
+            if level in ("warn", "err"):
+                # the level in words as well as in colour: a screen must not carry it by colour alone
+                words = f"{level}  {words}"
+            clock = [(" ", "text"), (stamp, "dim"), ("  ", "text"),
+                     (f"{str(entry.get('src', ''))[:12]:<12}", "dim"), ("  ", "text")]
+            folded = self._folded(w, words, indent)
+            if folded:
+                # the time and the source head the words' first line, as the page's grid puts them
+                rows.append(self._row(w, clock + self._indented(folded[0], style, 0)[1:]))
+                rows += [self._row(w, self._indented(line, style, indent)) for line in folded[1:]]
+            else:
+                rows.append(self._row(w, clock))
+        room = max(1, h - len(head) - 1)
         if self.follow:
-            self.log_scroll = max(0, len(self.log_lines) - h)
-        self.log_scroll = min(self.log_scroll, max(0, len(self.log_lines) - 1)) if self.log_lines else 0
-        lines: list = []
-        visible = self.log_lines[self.log_scroll:self.log_scroll + h]
+            # the top the follow keeps, so the first Up moves the view up one row from the bottom
+            self.log_scroll = max(0, len(rows) - room)
+            visible = rows[self.log_scroll:self.log_scroll + room]
+        else:
+            self.log_scroll = min(max(0, self.log_scroll), max(0, len(rows) - 1))
+            visible = rows[self.log_scroll:self.log_scroll + room]
         if not visible:
-            lines.append(self._clip([(" No output yet.", "dim")], w))
-        for e in visible:
-            stamp = time.strftime("%H:%M:%S", time.localtime(e.get("t", 0)))
-            prefix = {"warn": "warning  ", "err": "error  "}.get(e.get("lvl"), "")
-            style = {"warn": "warn", "err": "err"}.get(e.get("lvl"), "dim")
-            lines.append(self._clip([(f" {stamp}  {e.get('src', '')}  {prefix}{e.get('msg', '')}", style)], w))
-        st = self.state
+            visible = [self._row(w, self._indented("No output yet.", "dim", 1))]
+        # the newest line wears the page's brightest ink, as the page's own log does
+        if self.follow and visible:
+            last = len(visible) - 1
+            visible[last] = [(text, "title" if style in ("dim", "text") else style)
+                             for text, style in visible[last]]
+        built = head + visible
         meta = []
-        if st.get("engine_bin"):
-            meta.append(f"engine: {st['engine_bin']}" + ("" if st.get("engine_bin_found") else " (missing)"))
-        if st.get("data_dir"):
-            meta.append(f"profiles: {st['data_dir']}")
+        if self.state.get("engine_bin"):
+            meta.append(f"engine {self.state['engine_bin']}" +
+                        ("" if self.state.get("engine_bin_found") else " (missing)"))
+        if self.state.get("data_dir"):
+            meta.append(f"profiles {self.state['data_dir']}")
+        while len(built) < h - 1:
+            built.append(self._blank())
         if meta:
-            while len(lines) < h:
-                lines.append([])
-            lines[h - 1] = self._clip([(f" {'   ·   '.join(meta)}", "dim")], w)
-        return lines[:h]
+            built.append(self._row(w, self._indented(sep.join(meta), "dim", 1)))
+        return self._window(w, h, built)
 
-    def _hint_line(self, w: int) -> list:
-        f = self._focused_field()
-        if f is not None:
-            warn = self.warnings().get(f["key"])
-            if warn:
-                return self._clip([(f" {warn[1]}", warn[0])], w)
-            return self._clip([(f" {f.get('hint', '')}", "dim")], w)
-        return self._clip([(f" {PAGE_HINTS.get(self.page, '')}", "dim")], w)
+    def _window(self, w: int, h: int, built: list) -> list:
+        """The screen's window on a page: the rows that fit, and a marker each side when there are more
+        out of sight, so a long page never hides that it has one. A marker takes a row of its own rather
+        than standing over the row it points at."""
+        top = min(max(0, self.scroll.get(self.page, 0)), max(0, len(built) - h))
+        marks = (1 if top > 0 else 0) + (1 if top + h - 1 < len(built) else 0)
+        room = max(1, h - marks)
+        window = built[top:top + room]
+        if top > 0:
+            window = [self._marker(w, f"{MARKS['up']} {top} above{MARKS['sep']}PgUp")] + window
+        if len(built) > top + len(window):
+            window = window + [self._marker(w, f"{MARKS['down']} {len(built) - top - len(window)}"
+                                             f" more{MARKS['sep']}PgDn")]
+        self._win = (top, len(window) - marks)
+        return window
 
-    def _input_line(self, w: int) -> list:
-        im = self.input_mode
-        if im is None:
-            return []
-        return self._clip([(f" {im['title']}: {im['text']}", "text")], w)
+    @staticmethod
+    def _marker(w: int, text: str) -> list:
+        return [(" ", "text"), (text, "dim")]
 
+    # --- the overlays: Basalt's menu, its yes/no, and the help ------------------------------
     def _draw_overlay(self, lines: list, w: int, h: int) -> None:
-        """The open overlay, drawn over the content rows: a picker, a yes/no, or the help."""
+        """The open overlay over the content: a picker, a yes/no, or the help, in a box of the screen's
+        own ground with its corners drawn -- the page's own menu, in the terminal's own box."""
         ov = self.overlay
         if ov["kind"] == "help":
-            body = [("The terminal's keys", "header")]
+            body: list = [[("The terminal's keys", "title")], [("", "text")]]
             for keys, what in (
-                ("Tab / 1-6", "the pages"), ("Up/Down", "move between rows"), ("Enter", "edit or pick"),
-                ("Left/Right", "cycle a select's options"), ("Esc", "close, cancel, clear"),
+                ("Tab / 1-6", "the pages"), ("Up / Down", "move between rows"),
+                ("Enter", "edit a field, pick a row"), ("Left / Right", "cycle a select's options"),
+                ("PgUp / PgDn", "move a page at a time"), ("Esc", "close, cancel, clear"),
                 ("p s d", "profile: pick, save, delete"), ("i o", "import / export a config file"),
-                ("M R F", "registered model: pick, register, forget"),
-                ("g X", "start / stop the server"), ("m", "move the panel's port"),
-                ("w", "the endpoint"), ("q", "quit (the server stays on)"),
+                ("M R F", "registered model: pick, register, forget"), ("g X", "start / stop the server"),
+                ("m", "move the panel's port"), ("w", "the endpoint"), ("f", "the log follows again"),
+                ("q", "quit (the server stays on)"),
             ):
-                body.append((f"  {keys:<12} {what}", "text"))
-            self._stamp_box(lines, w, h, body, min(w - 4, 60))
+                body.append([("  ", "text"), (f"{keys:<12}", "accent"), (what, "dim")])
+            self._box(lines, w, h, body, min(w - 4, 62))
             return
         if ov["kind"] == "confirm":
-            body = [(ov["text"], "text"), ("", "text"), ("  y: yes   n / Esc: no", "dim")]
-            self._stamp_box(lines, w, h, body, min(w - 4, 70))
+            # the question, folded to the box's own width: a confirmation that runs out of its box is
+            # not one the reader can finish
+            box_w = min(w - 4, 68)
+            body = [[(line, "text")] for line in self._folded(box_w, str(ov["text"]), 0)]
+            body.append([("", "text")])
+            body.append([("  y  yes", "accent"), ("      n / Esc  no", "dim")])
+            self._box(lines, w, h, body, box_w)
             return
-        # the picker
-        body = [(ov["title"], "header")]
+        # the picker: the page's own dropdown, its rows and the keys that act on them
         items = ov["items"]
-        shown = items[:max(1, self._content_h - 2)]
+        inner = min(w - 6, 64)
+        room = max(1, self._content_h - 4)
+        shown = items[:room]
+        body = [[("  ", "text"), (str(ov["title"]), "head")], [("", "text")]]
         for i, item in enumerate(shown):
             label = item or "New settings (not saved)"
-            style = "sel" if i == ov["cursor"] else "text"
-            mark = ">" if i == ov["cursor"] else " "
-            body.append((f" {mark} {label}", style))
+            focused = i == ov["cursor"]
+            segs = [(" ", "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
+                    (" ", "text"), (label[:inner - 5], "sel::text" if focused else "text")]
+            body.append(self._row(inner, segs, fill=inner - 1))
         if len(items) > len(shown):
-            body.append((f"  ... and {len(items) - len(shown)} more", "dim"))
-        self._stamp_box(lines, w, h, body, min(w - 4, 70))
+            body.append([("  ", "text"), (f"{MARKS['down']} {len(items) - len(shown)} more", "dim")])
+        body.append([("", "text")])
+        body.append([("  ", "text"), ("Enter picks", "accent"), ("   d deletes", "dim"),
+                     ("   Esc cancels", "dim")])
+        self._box(lines, w, h, body, inner + 2)
 
-    def _stamp_box(self, lines: list, w: int, h: int, body: list, box_w: int) -> None:
-        """Write the overlay's rows over the content, centred, with a border of the screen's own ground."""
-        box_h = min(len(body) + 2, max(3, h - 6))
-        top = max(4, (h - box_h) // 2)
+    def _box(self, lines: list, w: int, h: int, body: list, box_w: int) -> None:
+        """Write the overlay's rows over the content, centred, in a box of the screen's own ground: the
+        corner, the sides, and the rows inside, padded so nothing of the page shows through."""
+        box_h = min(len(body) + 2, max(3, h - 4))
+        top = max(2, (h - box_h) // 2)
         left = max(0, (w - box_w) // 2)
-        border = ("+" + "-" * (box_w - 2) + "+", "dim")
-        while len(lines) < top:
+        inner = box_w - 2
+        M = MARKS
+        edges = [M["tl"] + M["rule"] * inner + M["tr"]]
+        edges += [M["vbar"]] * (box_h - 2)
+        edges += [M["bl"] + M["rule"] * inner + M["br"]]
+        while len(lines) < top + box_h:
             lines.append([])
         for row in range(box_h):
             y = top + row
             while len(lines) <= y:
                 lines.append([])
             if row == 0 or row == box_h - 1:
-                lines[y] = [("", "text")] * left + [border]
+                lines[y] = [(" " * left, "text"), (edges[row], "rule")]
                 continue
-            content = body[row - 1] if row - 1 < len(body) else ("", "text")
-            text, style = content
-            cut = text[:box_w - 5]
-            inner = f"| {cut:<{box_w - 5}s} |"
-            lines[y] = [("", "text")] * left + [(inner, style)]
+            content = body[row - 1] if row - 1 < len(body) else [("", "text")]
+            used = self._wide(content)
+            if used < inner:
+                last = content[-1][1] if content else "text"
+                content = list(content) + [(" " * (inner - used), last if last.startswith("sel::") else "text")]
+            lines[y] = [(" " * left, "text"), (M["vbar"], "rule")] + list(content) + [(M["vbar"], "rule")]
 
 
 # --- the terminal: the only part that needs one -------------------------------------------------
 
+# The terminal's own 16 colours, for the screens that have no 256-colour palette to spend: Basalt's
+# tokens as near to them as that palette allows.
+_ANSI16 = {"ground": 0, "surface": 0, "raised": 8, "line": 8, "fg": 15, "fg2": 7, "fg3": 8,
+           "accent": 9, "ember": 9, "olivine": 10, "sulfur": 11, "garnet": 1, "ink": 0}
+
+
+def _plain_attrs(curses) -> dict:
+    """A screen with no colour to spend: the structure stays, and what the colour said leans on bold,
+    dim and reverse. A selected row is reverse, which is all a monochrome screen has for it."""
+    out: dict = {}
+    for name, (fg, bg, bold) in STYLES.items():
+        attr = 0
+        if bold or fg in ("accent", "ember", "garnet"):
+            attr |= curses.A_BOLD
+        if fg == "fg3" and not bold:
+            attr |= curses.A_DIM
+        if bg in ("raised", "ember"):
+            attr |= curses.A_REVERSE
+        out[name] = attr
+    return out
+
+
 def _init_colors() -> dict:
-    """The panel's language in the terminal's own palette: accent, ok, warn, err, dim. A terminal without
-    colour keeps the structure and leans on bold and reverse."""
+    """The styles as curses attributes: Basalt's tokens at the 256-colour entry nearest them, the
+    terminal's own 16 where it has no 256-colour palette, and bold and reverse where it has none."""
     import curses
-    attrs = {"text": 0, "dim": curses.A_DIM, "title": curses.A_BOLD, "header": curses.A_BOLD,
-             "accent": curses.A_BOLD, "ok": curses.A_BOLD, "warn": 0, "err": curses.A_BOLD, "sel": curses.A_REVERSE}
     if not curses.has_colors():
-        attrs["accent"] |= curses.A_REVERSE
-        attrs["err"] |= curses.A_REVERSE
-        return attrs
+        return _plain_attrs(curses)
+    colours = _ANSI16 if curses.COLORS < 256 else IDX_OF
     curses.start_color()
-    try:
-        curses.use_default_colors()
-        bg = -1
-    except curses.error:
-        bg = curses.COLOR_BLACK
-    for pair, (name, fg) in enumerate((("accent", curses.COLOR_CYAN), ("ok", curses.COLOR_GREEN),
-                                       ("warn", curses.COLOR_YELLOW), ("err", curses.COLOR_RED)), 1):
-        curses.init_pair(pair, fg, bg)
-        attrs[name] = curses.color_pair(pair) | (curses.A_BOLD if name in ("accent", "ok", "err") else 0)
+    pairs: dict[str, int] = {}
+
+    def pair(name: str) -> int:
+        if name not in pairs:
+            fg, bg, _bold = STYLES[name]
+            curses.init_pair(len(pairs) + 1, colours[fg], colours[bg or "ground"])
+            pairs[name] = len(pairs)
+        return pairs[name] + 1
+
+    attrs: dict = {}
+    for name, (_fg, _bg, bold) in STYLES.items():
+        attrs[name] = curses.color_pair(pair(name)) | (curses.A_BOLD if bold else 0)
     return attrs
 
 
@@ -1254,38 +1907,38 @@ def _symbol(key: int) -> str | None:
 
 
 def _draw(scr, tui: Tui, attrs: dict) -> None:
+    """One screenful of the frame. The screen's ground is Basalt's own --basalt-950, set as the window's
+    background so every cell the frame does not name still wears it: the page's surfaces are the design,
+    not an accident of the terminal's theme."""
     import curses
     h, w = scr.getmaxyx()
+    ground = attrs.get("ground")
+    if ground:
+        scr.bkgdset(" ", ground)
     scr.erase()
     for y, segments in enumerate(tui.frame(w, h)):
         if y >= h:
             break
         x = 0
         for text, style in segments:
-            if x >= w - 1:
+            room = w - 1 - x
+            if room <= 0:
                 break
-            chunk = text[:w - 1 - x]
+            chunk = text[:room]
             if chunk:
                 try:
                     scr.addstr(y, x, chunk, attrs.get(style, 0))
                 except curses.error:
                     pass
-            x += len(text)
-    # the cursor belongs to the input line, and nowhere else
-    if tui.input_mode is not None:
-        try:
-            curses.curs_set(1)
-            im = tui.input_mode
-            cur_y = min(len(tui.frame(w, h)) - 1, h - 1)
-            cur_x = min(w - 2, 1 + len(im["title"]) + 2 + im["pos"])
-            scr.move(cur_y, cur_x)
-        except curses.error:
-            pass
-    else:
-        try:
-            curses.curs_set(0)
-        except curses.error:
-            pass
+            x += len(chunk)
+    # the cursor belongs to the open edit, and nowhere else
+    at = tui.input_cursor(w, h)
+    try:
+        curses.curs_set(1 if at else 0)
+        if at:
+            scr.move(at[1], at[0])
+    except curses.error:
+        pass
     scr.refresh()
 
 

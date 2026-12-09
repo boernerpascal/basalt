@@ -87,13 +87,21 @@ Model, Generation, Server, Advanced, Logs), and the contract is the window's -- 
 already runs on this PC, or starts one as its daemon, and quitting the terminal leaves the panel and the server
 it started on. `--port N` names the address to look for or start, as it does for the window.
 
-The screen carries the state, the page navigation, the banners, the summary strip with its note, and one line of
-keys per page; `?` lists them all. In short: Tab and 1-6 move between pages, Up/Down move over the rows, Enter
-edits a field or picks from a list, Left/Right cycle a select's options, p/s/d pick, save and delete a profile,
-i/o import and export a config file, M/R/F pick, register and forget a registered model, g/X start and stop the
-server, m moves the panel's port and w names the endpoint. Esc closes, cancels or clears. The log page follows
-the server's output like a terminal until it is scrolled back; f follows again. A terminal without colour keeps
-the structure, leaning on bold and reverse.
+The screen carries the state, the page navigation, the banners, the launch strip with its note and its two
+buttons, and one line of keys per page; `?` lists them all. In short: Tab and 1-6 move between pages, Up/Down
+move over the rows, Enter edits a field or picks from a list, Left/Right cycle a select's options, PgUp/PgDn move
+a page at a time, p/s/d pick, save and delete a profile, i/o import and export a config file, M/R/F pick,
+register and forget a registered model, g/X start and stop the server, m moves the panel's port, w names the
+endpoint and q quits. Esc closes, cancels or clears. The log page follows the server's output like a terminal
+until it is scrolled back; f follows again. A page longer than the screen says how much is out of sight, and the
+focused row stays in it.
+
+The look is the page's own, translated into a terminal. Basalt's tokens are the ones `serve/web/app.css` states,
+at the 256-colour entry nearest each; its hairlines stand in for its borders and boxes, its ember marks the
+current page and Start, and its raised surface is what a selected row wears. The screen's ground is Basalt's,
+so the panels read the same whatever the terminal's theme is. A terminal with no 256-colour palette keeps the
+structure in bold and reverse, and one that is not UTF-8 draws plain ASCII instead: no meaning rests on a mark
+alone, since a warning and the state say themselves in words.
 
 The terminal needs Python's curses module, which Linux and macOS ship and Windows gets from `windows-curses`;
 without it the launcher says so and points at `--web`. It asks for a terminal of at least 40x12.

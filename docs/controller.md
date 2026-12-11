@@ -82,19 +82,30 @@ started, the terminal stays open and its Ctrl+C ends the panel.
 ## The terminal
 
 `python3 -m desktop --tui` runs the same controller in the terminal, over the same loopback API, with no browser
-and no window toolkit: the panel's own field definitions build the form, the six pages are the same six (Overview,
-Model, Generation, Server, Advanced, Logs), and the contract is the window's -- it attaches to a panel that
-already runs on this PC, or starts one as its daemon, and quitting the terminal leaves the panel and the server
-it started on. `--port N` names the address to look for or start, as it does for the window.
+and no window toolkit. The contract is the window's -- it attaches to a panel that already runs on this PC, or
+starts one as its daemon, and quitting the terminal leaves the panel and the server it started on. `--port N`
+names the address to look for or start, as it does for the window.
 
-The screen carries the state, the page navigation, the banners, the launch strip with its note and its two
-buttons, and one line of keys per page; `?` lists them all. In short: Tab and 1-6 move between pages, Up/Down
-move over the rows, Enter edits a field or picks from a list, Left/Right cycle a select's options, PgUp/PgDn move
-a page at a time, p/s/d pick, save and delete a profile, i/o import and export a config file, M/R/F pick,
-register and forget a registered model, g/X start and stop the server, m moves the panel's port, w names the
-endpoint and q quits. Esc closes, cancels or clears. The log page follows the server's output like a terminal
-until it is scrolled back; f follows again. A page longer than the screen says how much is out of sight, and the
-focused row stays in it.
+The screen is built around what a run needs. The Main page carries the three decisions and nothing else: which
+model, at what context, with how many requests in parallel -- each one a row that Left/Right changes and Enter
+lists or types -- and under them the server's Start and Stop, with the state below. The model row flips through
+the registered models and its list points at a model file that is not registered yet; the context steps through
+the sizes the docs name and types any token count; the parallel requests step within Basalt's own 1..64. Each
+row says the model's own default beside the value when it differs, so what the run script tuned stays visible.
+
+Defaults are preserved per model. Picking a registered model loads its stored config exactly -- the settings
+its dedicated run script uses. The terminal opens on the running server's own config when one runs, else on
+the model it last opened on -- remembered in the data dir's `tui.json` -- else on the first registered model,
+else on the machine's `defaults.json`.
+
+Everything else lives on the Settings page: the rest of the form in its groups, the registry, the profiles,
+import and export, and the panel's port. The Logs page follows the server's output like a terminal until it
+is scrolled back; f follows again. `?` lists the keys; in short: Tab and 1-3 move between the pages, Up/Down
+move over the rows, Enter acts on the focused row, Left/Right flip the model, step the context and the
+parallel requests and cycle a select's options, s and x start and stop the server from any page, PgUp/PgDn
+move a page at a time, Esc closes, cancels or clears, and q quits. On the Settings page, p/S/d pick, save and
+delete a profile, M/R/F pick, register and forget a registered model, i/o import and export a config file, and
+m moves the panel's port.
 
 The look is the page's own, translated into a terminal. Basalt's tokens are the ones `serve/web/app.css` states,
 at the 256-colour entry nearest each; its hairlines stand in for its borders and boxes, its ember marks the
@@ -103,12 +114,12 @@ so the panels read the same whatever the terminal's theme is. A terminal with no
 structure in bold and reverse, and one that is not UTF-8 draws plain ASCII instead: no meaning rests on a mark
 alone, since a warning and the state say themselves in words.
 
-Nothing runs off the edge of the screen, and nothing important gives up its place to fit: a launch note too long
-to sit beside the summary takes a row of its own rather than costing the summary a group, a field's hint folds
-under the field, a log line and a banner's message fold rather than losing their ending, and a picker on a short
-screen keeps the keys it acts on and shows fewer of its rows. The screen is measured in cells rather than in
-characters, so a model path or an alias in any script fits, and the caret stands on the character it is beside.
-A page that fits keeps every row of it, markers included only for a row really left out of sight.
+Nothing runs off the edge of the screen, and nothing important gives up its place to fit: a note too long to
+sit under the buttons takes a row of its own, a field's hint folds under the field, a log line and a banner's
+message fold rather than losing their ending, and a picker on a short screen keeps the keys it acts on and
+shows fewer of its rows. The screen is measured in cells rather than in characters, so a model path or an
+alias in any script fits, and the caret stands on the character it is beside. A page that fits keeps every row
+of it, markers included only for a row really left out of sight.
 
 The terminal needs Python's curses module, which Linux and macOS ship and Windows gets from `windows-curses`;
 without it the launcher says so and points at `--web`. It asks for a terminal of at least 40x12.

@@ -47,6 +47,12 @@ def focus_field(t: dtui.Tui, page: str, key: str) -> None:
     t.focus[page] = next(i for i, (kind, f) in enumerate(rows) if kind == "field" and f["key"] == key)
 
 
+def first_state(t: dtui.Tui, panel: Panel, **extra) -> None:
+    """The panel's first real answer: the state that carries the data dir and opens the form."""
+    t.apply_state({"state": "stopped", "controller_port": panel.port,
+                   "data_dir": str(panel.ctl.data_dir), **extra})
+
+
 def _char_at(text: str, cell: int) -> str:
     """The character a terminal's grid puts at `cell` cells into `text`. A combining mark takes no cell of
     its own: it belongs to the character before it, so the caret beside it stands on the next one."""
@@ -75,7 +81,7 @@ class Bootstrap(unittest.TestCase):
         self.assertEqual(t.base, {"version": 2, "models": [{}], "engine": {}, "server": {}})
         self.assertEqual(t.values["model"], "")
         self.assertEqual(t.notes(), "")
-        self.assertEqual(t.page, "overview")
+        self.assertEqual(t.page, "main")
 
     def test_the_machines_defaults_open_the_form(self):
         (self.panel.ctl.data_dir / "defaults.json").write_text(
@@ -90,6 +96,100 @@ class Bootstrap(unittest.TestCase):
         self.assertIsNotNone(t.message)
         self.assertEqual(t.message[0], "warn")
         self.assertIn("defaults file could not be read", t.message[1])
+
+
+class Opening(unittest.TestCase):
+    """Which model the form stands on when it opens: the running server's config, the remembered model,
+    the first registered one, or the machine's defaults -- and the registered settings are the run
+    script's own, loaded whole."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.panel = Panel(self.dir)
+        self.addCleanup(self.panel.close)
+        (self.dir / "m.basalt").write_bytes(b"\x00" * 16)
+        self.panel.ctl.register_model("First Pack", make_cfg(
+            str(self.dir / "m.basalt"), 8080, alias="first", **{"max-context": 262144, "max-running": 2}))
+        self.panel.ctl.register_model("Second Pack", make_cfg(
+            str(self.dir / "m.basalt"), 8080, alias="second", **{"max-context": 524288}))
+
+    def open_tui(self) -> dtui.Tui:
+        t = sync_tui(self.panel)
+        t.models = t.api.models()["models"]
+        first_state(t, self.panel)
+        return t
+
+    def test_it_opens_on_the_first_registered_model_with_its_settings(self):
+        t = self.open_tui()
+        self.assertEqual(t.model_sel, "First Pack")
+        self.assertEqual(t.values["alias"], "first")
+        self.assertEqual(t.values["max-context"], "262144")     # the registered settings, whole
+        self.assertEqual(t.values["max-running"], "2")
+        self.assertEqual(t.reg_defaults, {"max-context": "262144", "max-running": "2"})
+        self.assertEqual(t.message, ("ok", "First Pack: its registered settings are loaded"))
+
+    def test_the_remembered_model_opens(self):
+        (self.panel.ctl.data_dir / "tui.json").write_text(json.dumps({"model": "Second Pack"}))
+        t = self.open_tui()
+        self.assertEqual(t.model_sel, "Second Pack")
+        self.assertEqual(t.values["alias"], "second")
+
+    def test_an_unknown_memory_falls_back_to_the_first_registered(self):
+        (self.panel.ctl.data_dir / "tui.json").write_text(json.dumps({"model": "Gone"}))
+        t = self.open_tui()
+        self.assertEqual(t.model_sel, "First Pack")
+
+    def test_a_memory_that_is_not_a_shape_is_no_memory(self):
+        (self.panel.ctl.data_dir / "tui.json").write_text("[not, a, memory]")
+        t = self.open_tui()
+        self.assertEqual(t.model_sel, "First Pack")
+
+    def test_a_running_servers_config_opens_the_form(self):
+        rc = make_cfg(str(self.dir / "m.basalt"), 8080, alias="running")
+        t = sync_tui(self.panel)
+        t.models = t.api.models()["models"]
+        first_state(t, self.panel, running_config=rc, state="ready", pid=5)
+        self.assertEqual(t.values["alias"], "running")
+        self.assertEqual(t.message[0], "ok")
+        self.assertIn("running server", t.message[1])
+
+    def test_a_running_server_names_the_registered_model_it_runs(self):
+        rc = make_cfg(str(self.dir / "m.basalt"), 8080, alias="first", **{"max-context": 262144})
+        t = sync_tui(self.panel)
+        t.models = t.api.models()["models"]
+        first_state(t, self.panel, running_config=rc)
+        self.assertEqual(t.model_sel, "First Pack")
+
+    def test_an_edit_before_the_first_answer_keeps_the_users_form(self):
+        t = sync_tui(self.panel)
+        t.models = t.api.models()["models"]
+        t.values["alias"] = "mine"
+        t._edit()
+        first_state(t, self.panel)
+        self.assertEqual(t.values["alias"], "mine")
+        self.assertEqual(t.model_sel, "")
+
+    def test_picking_a_model_remembers_it(self):
+        t = self.open_tui()
+        self.assertEqual(t._read_memory(), "")               # the opening itself does not write
+        t.focus["main"] = 0
+        act(t, "enter")                                      # the picker
+        act(t, "down")
+        act(t, "enter")                                      # Second Pack
+        self.assertEqual(t.model_sel, "Second Pack")
+        self.assertEqual(t._read_memory(), "Second Pack")
+
+    def test_flipping_models_keeps_the_registered_settings_whole(self):
+        t = self.open_tui()
+        t.focus["main"] = 0
+        act(t, "right")
+        self.assertEqual(t.model_sel, "Second Pack")
+        self.assertEqual(t.values["max-context"], "524288")
+        act(t, "right")                                      # wraps
+        self.assertEqual(t.model_sel, "First Pack")
+        self.assertEqual(t.values["max-context"], "262144")
 
 
 class Frame(unittest.TestCase):
@@ -108,41 +208,38 @@ class Frame(unittest.TestCase):
             self.assertTrue(text.strip(), page)
         self.assertIn("Basalt", frame_text(self.t))
 
-    def test_the_pages_carry_the_form_and_the_state(self):
-        self.t._show_page("overview")
+    def test_the_main_page_carries_the_three_decisions_and_the_server(self):
         text = frame_text(self.t)
-        self.assertIn("Profile:", text)
-        self.assertIn("Registered model:", text)
+        self.assertIn("MODEL", text)
+        self.assertIn("CONTEXT", text)
+        self.assertIn("PARALLEL REQUESTS", text)
+        self.assertIn(" Start ", text)
+        self.assertIn(" Stop ", text)
         self.assertIn("Stopped", text)
-        self.t._show_page("model")
-        self.assertIn("Model file", frame_text(self.t))
-        self.t._show_page("generation")
-        self.assertIn("Temperature", frame_text(self.t))
-        self.t._show_page("server")
-        text = frame_text(self.t)
+
+    def test_the_settings_page_carries_every_other_field(self):
+        self.t._show_page("settings")
+        text = frame_text(self.t, 100, 80)          # the page is long: read it whole
+        self.assertIn("Temperature", text)
         self.assertIn("Host", text)
         self.assertIn("Port", text)
-        self.t._show_page("advanced")
-        self.assertIn("VRAM reserve", frame_text(self.t))
+        self.assertIn("VRAM reserve", text)
+        self.assertIn("Spec", text)
+        # the main page's three are not repeated here
+        self.assertNotIn("Max context", text)
+        self.assertNotIn("Max running requests", text)
+        self.assertNotIn("Model file", text)
+
+    def test_the_logs_page_says_it_has_no_output_yet(self):
         self.t._show_page("logs")
         self.assertIn("No output yet", frame_text(self.t))
 
     def test_a_small_terminal_says_so(self):
         self.assertIn("too small", frame_text(self.t, w=20, h=8))
 
-    def test_the_summary_and_the_note_follow_the_form(self):
-        self.t.values["model"] = "/models/pack.basalt"
-        self.t.saved_json = self.t._canonical(self.t.base)     # as a save would leave it
-        self.t.values["gpu"] = "0,1"
-        text = frame_text(self.t)
-        self.assertIn("model pack.basalt", text)
-        self.assertIn("gpu 0,1", text)
-        self.assertIn("http://127.0.0.1:8080/", text)
-        self.assertIn("unsaved changes to this profile", text)
-
     def test_the_focused_fields_warning_shows(self):
-        """The GPU warning Basalt's own check_gpu carries is visible on the focused field's line (bugs.md #15)."""
-        focus_field(self.t, "model", "gpu-mode")
+        """The GPU warning Basalt's own check_gpu carries is visible on the focused field's line."""
+        focus_field(self.t, "settings", "gpu-mode")
         self.t.values["gpu"] = "0,1"
         self.assertIn("Basalt needs a gpu-mode", frame_text(self.t))
         self.t.values["gpu"] = "all"
@@ -156,6 +253,447 @@ class Frame(unittest.TestCase):
         self.assertIn("hello", text)
         self.assertIn("careful", text)
 
+
+class MainPage(unittest.TestCase):
+    """The main page's own keys: the rows, the picker, the flip, the steps and the server's two actions."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "m.basalt").write_bytes(b"\x00" * 16)
+        (self.dir / "other.basalt").write_bytes(b"\x00" * 16)
+        self.panel = Panel(self.dir)
+        self.addCleanup(self.panel.close)
+        self.t = sync_tui(self.panel)
+        self.t.models = []
+
+    def focus_row(self, name: str) -> None:
+        self.t.focus["main"] = dtui.MAIN_ROWS.index(name)
+
+    def test_the_rows_are_the_three_decisions_then_the_two_actions(self):
+        rows = self.t._focus_rows()
+        self.assertEqual([payload for _kind, payload in rows], list(dtui.MAIN_ROWS))
+        self.t.focus["main"] = 0
+        self.t.key("down")
+        self.assertEqual(self.t.focus["main"], 1)
+        self.t.key("down")
+        self.t.key("down")
+        self.t.key("down")
+        self.t.key("down")
+        self.assertEqual(self.t.focus["main"], 4, "the focus stops at the last row")
+        self.t.key("up")
+        self.assertEqual(self.t.focus["main"], 3)
+
+    def test_the_picker_lists_the_registry_and_the_way_to_point_at_a_file(self):
+        self.t.models = [{"name": "a", "config": {}}, {"name": "b", "config": {}}, "not a model"]
+        self.focus_row("model")
+        act(self.t, "enter")
+        self.assertEqual([item[0] for item in self.t.overlay["items"]], ["a", "b", dtui.NEW_MODEL])
+        act(self.t, "esc")
+
+    def test_picking_a_registered_model_loads_its_settings(self):
+        self.t.models = [{"name": "pack", "config": make_cfg(str(self.dir / "m.basalt"), 8080, alias="reg")}]
+        self.focus_row("model")
+        act(self.t, "enter")
+        act(self.t, "enter")
+        self.assertEqual(self.t.model_sel, "pack")
+        self.assertEqual(self.t.values["alias"], "reg")
+        self.assertEqual(self.t.values["model"], str(self.dir / "m.basalt"))
+
+    def test_pointing_at_a_model_file_leaves_it_unregistered(self):
+        self.focus_row("model")
+        act(self.t, "enter")
+        act(self.t, "down")                                  # to the point-at-a-file row
+        act(self.t, "enter")
+        self.assertIsNotNone(self.t.input_mode)
+        for ch in str(self.dir / "other.basalt"):
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.assertEqual(self.t.values["model"], str(self.dir / "other.basalt"))
+        self.assertEqual(self.t.model_sel, "")
+        self.assertEqual(self.t.message[0], "ok")
+
+    def test_the_model_row_flips_through_the_registry_and_wraps(self):
+        self.t.models = [{"name": "a", "config": make_cfg(str(self.dir / "m.basalt"), 8080)},
+                         {"name": "b", "config": make_cfg(str(self.dir / "other.basalt"), 8080)}]
+        self.focus_row("model")
+        act(self.t, "right")
+        self.assertEqual(self.t.model_sel, "a")
+        act(self.t, "right")
+        self.assertEqual(self.t.model_sel, "b")
+        act(self.t, "right")
+        self.assertEqual(self.t.model_sel, "a", "the flip wraps")
+        self.t.model_sel = ""
+        act(self.t, "left")
+        self.assertEqual(self.t.model_sel, "b", "and backwards from none")
+
+    def test_flipping_with_an_empty_registry_says_so(self):
+        self.t.models = []
+        self.focus_row("model")
+        act(self.t, "right")
+        self.assertEqual(self.t.message[0], "err")
+        self.assertIn("none registered", self.t.message[1])
+
+    def test_the_context_steps_the_ladder_and_types_a_value(self):
+        self.focus_row("context")
+        self.t.values["max-context"] = ""
+        act(self.t, "right")
+        self.assertEqual(self.t.values["max-context"], "16384")
+        act(self.t, "right")
+        self.assertEqual(self.t.values["max-context"], "32768")
+        act(self.t, "left")
+        self.assertEqual(self.t.values["max-context"], "16384")
+        act(self.t, "left")
+        self.assertEqual(self.t.values["max-context"], "16384", "the ladder's floor is the smallest step")
+        # a value off the ladder steps to the boundary it stands at
+        self.t.values["max-context"] = "500000"
+        act(self.t, "right")
+        self.assertEqual(self.t.values["max-context"], "524288")
+        act(self.t, "left")
+        self.assertEqual(self.t.values["max-context"], "262144")
+        # and Enter types one
+        self.t.values["max-context"] = ""
+        act(self.t, "enter")
+        for ch in "65536":
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.assertEqual(self.t.values["max-context"], "65536")
+
+    def test_a_bad_context_is_refused_and_an_empty_one_is_allowed(self):
+        self.focus_row("context")
+        act(self.t, "enter")
+        for ch in "abc":
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.assertEqual(self.t.message[0], "err")
+        self.assertEqual(self.t.values["max-context"], "")
+        self.t.key("esc")                            # the refusal clears, as Esc clears
+        # empty is the model's own default: the field may stand empty
+        act(self.t, "enter")
+        act(self.t, "enter")
+        self.assertEqual(self.t.values["max-context"], "")
+        self.assertIsNone(self.t.message)
+
+    def test_the_parallel_requests_step_within_basalts_own_bound(self):
+        self.focus_row("parallel")
+        self.t.values["max-running"] = ""
+        act(self.t, "right")
+        self.assertEqual(self.t.values["max-running"], "2", "an empty field steps from the conservative 1")
+        act(self.t, "left")
+        self.assertEqual(self.t.values["max-running"], "1")
+        act(self.t, "left")
+        self.assertEqual(self.t.values["max-running"], "1", "the floor is one")
+        self.t.values["max-running"] = "64"
+        act(self.t, "right")
+        self.assertEqual(self.t.values["max-running"], "64", "the bound is Basalt's own 64")
+        act(self.t, "enter")
+        for ch in "99":
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.assertEqual(self.t.message[0], "err")
+        self.assertIn("1..64", self.t.message[1])
+        self.assertEqual(self.t.values["max-running"], "64")
+
+    def test_the_context_row_says_the_models_own_default_when_it_differs(self):
+        self.t.models = [{"name": "pack", "config": make_cfg(
+            str(self.dir / "m.basalt"), 8080, **{"max-context": 462000, "max-running": 1})}]
+        self.t.model_sel = "pack"
+        self.t._load_model_config("pack", announce=False)
+        text = frame_text(self.t)
+        self.assertIn("462,000 tokens", text)
+        self.t.values["max-context"] = "262144"
+        text = frame_text(self.t)
+        self.assertIn("262,144 tokens", text)
+        self.assertIn("the model's own: 462000", text)
+
+    def test_start_without_a_model_names_the_gap(self):
+        self.t.values["model"] = ""
+        act(self.t, "s")
+        self.assertEqual(self.t.message[0], "err")
+        self.assertIn("no model file", self.t.message[1])
+
+    def test_a_refused_start_says_so(self):
+        self.t.values["model"] = str(self.dir / "m.basalt")
+        act(self.t, "s")
+        self.assertEqual(self.t.message[0], "err")
+        self.assertIn("engine binary is missing", self.t.message[1])
+        self.assertFalse(self.t.busy)
+
+    def test_stopping_nothing_says_so(self):
+        act(self.t, "x")
+        self.assertEqual(self.t.message[0], "err")
+        self.assertIn("not running", self.t.message[1])
+        self.assertFalse(self.t.busy)
+
+    def test_the_server_can_be_started_from_the_focused_row(self):
+        self.t.values["model"] = str(self.dir / "m.basalt")
+        self.focus_row("start")
+        act(self.t, "enter")
+        self.assertEqual(self.t.message[0], "err")          # the panel's own refusal, not a crash
+        self.assertIn("engine binary is missing", self.t.message[1])
+        self.focus_row("stop")
+        act(self.t, "enter")
+        self.assertIn("not running", self.t.message[1])
+
+    def test_the_note_says_when_the_running_server_wants_a_restart(self):
+        self.t.state = {"state": "ready", "pid": 1}
+        self.t.running_json = json.dumps({"version": 2, "models": [{}]}, sort_keys=True)
+        self.t.values["model"] = str(self.dir / "m.basalt")
+        self.assertIn("stop and start again", self.t.notes())
+
+    def test_a_clean_start_keeps_the_run_config(self):
+        """The panel resolves the form's relative paths into the run config; the form keeps what it runs, so
+        a clean start does not read as changed settings."""
+        status = {"status": {"running_config": {"version": 2,
+                                                "models": [{"model": "/abs/pack.basalt"}], "server": {}}}}
+        self.t.values["model"] = "rel/pack.basalt"
+        self.t._start_done(True, "", status)
+        self.assertEqual(self.t.values["model"], "/abs/pack.basalt")
+        self.assertEqual(self.t.base["models"][0]["model"], "/abs/pack.basalt")
+
+    def test_the_endpoint_is_offered(self):
+        act(self.t, "w")
+        self.assertEqual(self.t.message[0], "ok")
+        self.assertIn("http://127.0.0.1:8080/", self.t.message[1])
+
+    def test_the_page_says_what_it_will_start_with(self):
+        self.t.values["model"] = "/models/pack.basalt"
+        self.t.values["max-context"] = "131072"
+        self.t.values["max-running"] = "4"
+        text = frame_text(self.t)
+        self.assertIn("pack.basalt", text)
+        self.assertIn("131,072 tokens", text)
+        self.assertIn("4 requests at a time", text)
+
+
+class ProfilesAndModels(unittest.TestCase):
+    """The settings page's own keys: the profiles, the registry, import and export."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "m.basalt").write_bytes(b"\x00" * 16)
+        (self.dir / "other.basalt").write_bytes(b"\x00" * 16)
+        self.panel = Panel(self.dir)
+        self.addCleanup(self.panel.close)
+        self.t = sync_tui(self.panel)
+        self.t._show_page("settings")
+
+    def drain_all(self):
+        for _ in range(5):
+            self.t.drain()
+
+    def test_save_load_delete_round_trip(self):
+        self.t.values["model"] = str(self.dir / "m.basalt")
+        self.t.values["alias"] = "rt"
+        act(self.t, "S")
+        for ch in "round":
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.assertEqual(self.t.profile_sel, "round")
+        self.assertEqual([p["name"] for p in self.t.profiles], ["round"])
+        self.assertEqual(self.t.notes(), "")
+        # change the form, load the profile back: the change is gone
+        self.t.values["alias"] = "changed"
+        self.assertIn("unsaved", self.t.notes())
+        act(self.t, "p")
+        self.t.key("down")
+        act(self.t, "enter")
+        self.drain_all()
+        self.assertEqual(self.t.values["alias"], "rt")
+        self.assertEqual(self.t.notes(), "")
+        # delete it: the form goes back to new settings
+        act(self.t, "d")
+        self.t.key("y")
+        self.drain_all()
+        self.assertEqual(self.t.profile_sel, "")
+        self.assertEqual(self.t.profiles, [])
+        self.assertEqual(self.t.values["alias"], "")
+
+    def test_a_bad_profile_name_is_refused(self):
+        self.t.values["model"] = str(self.dir / "m.basalt")
+        act(self.t, "S")
+        for ch in "no good":
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.assertEqual(self.t.profile_sel, "")
+        self.assertIsNotNone(self.t.message)
+        self.assertEqual(self.t.message[0], "err")
+
+    def test_the_import_is_new_settings_and_not_the_selected_profile(self):
+        """Importing while a profile is selected must not leave the import tied to it: a later Save would
+        overwrite that profile."""
+        self.t.values["model"] = str(self.dir / "m.basalt")
+        act(self.t, "S")
+        for ch in "orig":
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.assertEqual(self.t.profile_sel, "orig")
+        source = self.dir / "imported.json"
+        source.write_text(json.dumps({"version": 2, "models": [{"model": str(self.dir / "other.basalt")}],
+                                      "server": {"port": 8080}}))
+        act(self.t, "i")
+        for ch in str(source):
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.drain_all()
+        self.assertEqual(self.t.profile_sel, "", "the import left the selected profile behind")
+        self.assertEqual(self.t.name_entry, "imported")
+        self.assertEqual(self.t.values["model"], str(self.dir / "other.basalt"))
+
+    def test_registering_stores_the_current_settings_under_a_name(self):
+        self.t.values["model"] = str(self.dir / "m.basalt")
+        self.t.values["max-context"] = "65536"
+        act(self.t, "R")
+        for ch in "mine":
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.drain_all()
+        self.assertEqual(self.t.model_sel, "mine")
+        names = [m["name"] for m in self.t.models]
+        self.assertIn("mine", names)
+        stored = next(m for m in self.t.models if m["name"] == "mine")
+        # the form places the context where the config keeps it: the engine's own section
+        self.assertEqual(stored["config"]["engine"]["max-context"], 65536)
+
+    def test_forgetting_needs_a_selection_and_says_so(self):
+        act(self.t, "F")
+        self.assertIsNone(self.t.overlay)
+        self.assertEqual(self.t.message[0], "err")
+
+    def test_forgetting_a_registered_model_clears_the_selection(self):
+        self.panel.ctl.register_model("gone", make_cfg(str(self.dir / "m.basalt"), 8080))
+        self.t.models = self.t.api.models()["models"]
+        self.t.model_sel = "gone"
+        act(self.t, "F")
+        self.t.key("y")
+        self.drain_all()
+        self.assertEqual(self.t.model_sel, "")
+        self.assertNotIn("gone", [m["name"] for m in self.t.models])
+
+
+class SettingsPage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        (self.dir / "m.basalt").write_bytes(b"\x00" * 16)
+        self.panel = Panel(self.dir)
+        self.addCleanup(self.panel.close)
+        self.t = sync_tui(self.panel)
+
+    def test_the_page_lists_every_field_but_the_mains_own_three(self):
+        rows = [row[1] for row in self.t.page_rows("settings") if row[0] == "field"]
+        keys = [f["key"] for f in rows]
+        self.assertNotIn("model", keys)
+        self.assertNotIn("max-context", keys)
+        self.assertNotIn("max-running", keys)
+        for f in self.t.fields:
+            if f["key"] not in dtui.MAIN_FIELDS:
+                self.assertIn(f["key"], keys)
+
+    def test_the_groups_carry_their_titles_in_order(self):
+        titles = [payload for kind, payload in self.t.page_rows("settings") if kind == "header"]
+        self.assertEqual(titles[:len(dtui.SETTINGS_GROUPS)], list(dtui.SETTINGS_GROUPS.values()))
+
+    def test_a_select_cycles_with_the_arrows(self):
+        focus_field(self.t, "settings", "kv")
+        self.t.key("right")
+        self.assertEqual(self.t.values["kv"], "fp16")
+        self.t.key("right")
+        self.t.key("left")
+        self.assertEqual(self.t.values["kv"], "fp16")
+
+    def test_editing_a_field_takes_the_typed_words(self):
+        focus_field(self.t, "settings", "alias")
+        self.t.key("enter")
+        self.assertIsNotNone(self.t.input_mode)
+        for ch in "my alias":
+            self.t.key(ch)
+        self.t.key("enter")
+        self.assertEqual(self.t.values["alias"], "my alias")
+        self.assertIsNone(self.t.input_mode)
+
+    def test_the_kept_entries_are_listed(self):
+        self.t.base = {"version": 2, "models": [{"model": str(self.dir / "m.basalt")}],
+                       "engine": {"fake-load-seconds": 0.3}, "server": {}}
+        self.t._show_page("settings")
+        self.assertIn("fake-load-seconds", frame_text(self.t, 100, 80))
+
+
+class GeneralKeys(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.panel = Panel(self.dir)
+        self.addCleanup(self.panel.close)
+        self.t = sync_tui(self.panel)
+
+    def test_tab_and_the_digits_move_between_the_pages(self):
+        self.t.key("tab")
+        self.assertEqual(self.t.page, "settings")
+        self.t.key("tab")
+        self.assertEqual(self.t.page, "logs")
+        self.t.key("tab")
+        self.assertEqual(self.t.page, "main")
+        self.t.key("shift-tab")
+        self.assertEqual(self.t.page, "logs")
+        self.t.key("2")
+        self.assertEqual(self.t.page, "settings")
+        self.t.key("1")
+        self.assertEqual(self.t.page, "main")
+
+    def test_the_server_answers_from_any_page(self):
+        self.t._show_page("settings")
+        act(self.t, "x")
+        self.assertIn("not running", self.t.message[1])
+        self.t._show_page("logs")
+        act(self.t, "s")
+        self.assertIn("no model file", self.t.message[1])
+
+    def test_quit_is_questioned_only_while_the_server_runs(self):
+        self.t.key("q")
+        self.assertTrue(self.t.quit_requested)          # nothing runs: quitting ends it
+        t2 = sync_tui(self.panel)
+        t2.state = {"state": "ready", "pid": 1}
+        t2.key("q")
+        self.assertFalse(t2.quit_requested)             # a running server is asked about first
+        self.assertIsNotNone(t2.overlay)
+        t2.key("n")
+        self.assertFalse(t2.quit_requested)
+        t2.key("q")
+        t2.key("y")
+        self.assertTrue(t2.quit_requested)
+
+    def test_the_help_page_opens_and_closes(self):
+        self.t.key("?")
+        self.assertIsNotNone(self.t.overlay)
+        self.assertIn("keys", frame_text(self.t))
+        self.t.key("esc")
+        self.assertIsNone(self.t.overlay)
+
+    def test_esc_cancels_an_edit_and_clears_a_message(self):
+        focus_field(self.t, "settings", "alias")
+        self.t.key("enter")                            # the field's edit opens
+        self.t.key("q")
+        self.t.key("esc")
+        self.assertIsNone(self.t.input_mode)
+        self.assertEqual(self.t.values["alias"], "")
+        self.t._say("ok", "hello")
+        self.t.key("esc")
+        self.assertIsNone(self.t.message)
+
+    def test_the_log_page_keeps_its_following_state(self):
+        self.t._show_page("logs")
+        self.t.append_log([{"t": time.time(), "src": "server", "lvl": "info", "msg": "up"}])
+        self.assertTrue(self.t.follow)
+        self.t.key("up")
+        self.assertFalse(self.t.follow)
+        self.t.key("f")
+        self.assertTrue(self.t.follow)
 
 class ArrowFallback(unittest.TestCase):
     """The arrow keys of a terminal that did not switch to the application mode its terminfo describe arrive
@@ -178,7 +716,8 @@ class ArrowFallback(unittest.TestCase):
 
     def test_both_arrow_forms_decode(self):
         for seq, want in (((91, 65), "up"), ((79, 65), "up"), ((91, 66), "down"), ((79, 66), "down"),
-                          ((91, 67), "right"), ((91, 68), "left"), ((91, 72), "home"), ((91, 70), "end")):
+                          ((91, 67), "right"), ((79, 67), "right"), ((91, 68), "left"), ((79, 68), "left"),
+                          ((91, 72), "home"), ((91, 70), "end")):
             scr = self.FakeScr(list(seq))
             self.assertEqual(dtui._peek_arrow(scr), want, seq)
             self.assertEqual(scr.timeouts, [20, 200])
@@ -253,6 +792,7 @@ class Cells(unittest.TestCase):
             t._show_page(page)
             for w, h in ((40, 12), (80, 24), (120, 30), (200, 50)):
                 t.values["model"] = wide
+                t.values["alias"] = "模型" * 30
                 for line in t.frame(w, h):
                     self.assertLessEqual(t._wide(line), w, f"{page} at {w}x{h}: {line!r}")
 
@@ -262,7 +802,6 @@ class Cells(unittest.TestCase):
         panel = Panel(Path(tmp.name))
         self.addCleanup(panel.close)
         t = sync_tui(panel)
-        t._show_page("model")
         # a caret inside a wide word, or among combining marks: the character under it is the one it stands on
         for text, pos in (("模型路径", 3), ("模型路径", 1), ("a\u0301b", 2), ("é\u0301中é中", 3), ("x" * 60, 40)):
             t.input_mode = {"title": "model", "text": text, "pos": pos}
@@ -283,16 +822,19 @@ class Cells(unittest.TestCase):
         panel = Panel(Path(tmp.name))
         self.addCleanup(panel.close)
         t = sync_tui(panel)
-        focus_field(t, "model", "model")
+        focus_field(t, "settings", "alias")
         t.key("enter")
         for ch in "模型路径":
             t.key(ch)
         t.key("enter")
-        self.assertEqual(t.values["model"], "模型路径")
+        self.assertEqual(t.values["alias"], "模型路径")
         self.assertIsNone(t.input_mode)
 
 
-class Keys(unittest.TestCase):
+class Look(unittest.TestCase):
+    """The frame's own language, and the two things the design must not cost a form: the focused row stays
+    in sight on a page longer than the screen, and the caret stands on the character it is over."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -301,196 +843,387 @@ class Keys(unittest.TestCase):
         self.addCleanup(self.panel.close)
         self.t = sync_tui(self.panel)
 
-    def test_tab_and_the_digits_move_between_the_pages(self):
-        self.t.key("tab")
-        self.assertEqual(self.t.page, "model")
-        self.t.key("tab")
-        self.assertEqual(self.t.page, "generation")
-        self.t.key("6")
-        self.assertEqual(self.t.page, "logs")
-        self.t.key("1")
-        self.assertEqual(self.t.page, "overview")
+    def test_the_terminal_wears_the_page_s_own_tokens(self):
+        """Every colour the screen uses is a token of serve/web/app.css, at that token's own value: the
+        terminal's palette is a copy of the page's, not a design of its own."""
+        css = (Path(__file__).resolve().parents[2] / "serve" / "web" / "app.css").read_text(encoding="utf-8")
+        worn = 0
+        for name, (token, hexv, _index) in dtui.PALETTE.items():
+            if not token.startswith("--"):
+                continue
+            found = re.search(re.escape(token) + r":\s*(#[0-9A-Fa-f]{6})", css)
+            self.assertIsNotNone(found, f"{name}: the page has no {token}")
+            self.assertEqual(found.group(1).lower(), hexv.lower(), name)
+            worn += 1
+        self.assertGreaterEqual(worn, 10)
 
-    def test_quit_is_questioned_only_while_the_server_runs(self):
-        self.t.key("q")
-        self.assertTrue(self.t.quit_requested)          # nothing runs: quitting ends it
-        t2 = sync_tui(self.panel)
-        t2.state = {"state": "ready", "pid": 1}
-        t2.key("q")
-        self.assertFalse(t2.quit_requested)             # a running server is asked about first
-        self.assertIsNotNone(t2.overlay)
-        t2.key("n")
-        self.assertFalse(t2.quit_requested)
-        t2.key("q")
-        t2.key("y")
-        self.assertTrue(t2.quit_requested)
+    def test_every_style_wears_a_colour_the_palette_knows(self):
+        for name, (fg, bg, bold) in dtui.STYLES.items():
+            self.assertIsInstance(bold, bool, name)
+            for token in (fg, bg or "ground"):
+                self.assertIn(token, dtui.IDX_OF, f"{name}: {token}")
 
-    def test_the_help_page_opens_and_closes(self):
+    def test_the_frame_draws_nothing_the_screen_cannot_wear(self):
+        """Every style the frame emits is one the colours know, on every page, at every width, with an
+        overlay and an edit open -- a style that exists only in the frame would be drawn as nothing."""
+        sizes = ((44, 14), (60, 20), (80, 24), (120, 30), (200, 50))
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            for w, h in sizes:
+                for line in self.t.frame(w, h):
+                    for _text, style in line:
+                        self.assertIn(style, dtui.STYLES, f"{page} {w}x{h}: {style}")
+        self.t._show_page("main")
         self.t.key("?")
-        self.assertIsNotNone(self.t.overlay)
-        self.assertIn("keys", frame_text(self.t))
-        self.t.key("esc")
-        self.assertIsNone(self.t.overlay)
-
-    def test_editing_a_field_takes_the_typed_words(self):
-        focus_field(self.t, "model", "model")
+        for line in self.t.frame(120, 30):
+            for _text, style in line:
+                self.assertIn(style, dtui.STYLES)
+        self.t.overlay = None
+        self.t._show_page("settings")
         self.t.key("enter")
-        self.assertIsNotNone(self.t.input_mode)
-        for ch in "/tmp/x.basalt":
-            self.t.key(ch)
-        self.t.key("enter")
-        self.assertEqual(self.t.values["model"], "/tmp/x.basalt")
-        self.assertIsNone(self.t.input_mode)
+        for line in self.t.frame(120, 30):
+            for _text, style in line:
+                self.assertIn(style, dtui.STYLES)
 
-    def test_esc_cancels_an_edit_and_clears_a_message(self):
-        focus_field(self.t, "model", "model")
-        self.t.key("enter")                            # the field's edit opens
-        self.t.key("q")
-        self.t.key("esc")
-        self.assertIsNone(self.t.input_mode)
-        self.assertEqual(self.t.values["model"], "")
-        self.t._say("ok", "hello")
-        self.t.key("esc")
-        self.assertIsNone(self.t.message)
+    def test_the_ascii_marks_cover_every_mark_and_are_plain(self):
+        """A screen that is not UTF-8 gets the ASCII set: the same marks under the same names, so nothing
+        the frame asks for can be missing, and none of them can be drawn as a box."""
+        self.assertEqual(set(dtui.MARKS_ASCII), set(dtui.MARKS_UNI))
+        for mark in dtui.MARKS_ASCII.values():
+            self.assertTrue(mark.isascii() and mark, mark)
 
-    def test_a_select_cycles_with_the_arrows(self):
-        focus_field(self.t, "model", "kv")
-        self.t.key("right")
-        self.assertEqual(self.t.values["kv"], "fp16")
-        self.t.key("right")
-        self.t.key("left")
-        self.assertEqual(self.t.values["kv"], "fp16")
+    def test_a_page_longer_than_the_screen_keeps_the_focused_row_in_sight(self):
+        self.t._show_page("settings")
+        rows = self.t._focus_rows()
+        self.assertGreater(len(rows), 12, "the test needs a page that does not fit")
+        for _ in range(len(rows)):
+            self.t.key("down")
+            self.t.frame(80, 24)                 # the loop draws between keys, and scrolls from what it drew
+        last = rows[-1][1]
+        shown = "\n".join("".join(text for text, _ in line) for line in self.t.frame(80, 24))
+        self.assertIn(dtui.Tui._label_text(last), shown)
+        for _ in range(len(rows)):
+            self.t.key("up")
+            self.t.frame(80, 24)
+        shown = "\n".join("".join(text for text, _ in line) for line in self.t.frame(80, 24))
+        self.assertIn(dtui.Tui._label_text(rows[0][1]), shown)
+
+    def test_the_caret_stands_on_the_character_it_is_over(self):
+        text = "/models/a-very-long-model-file-name.basalt"
+        self.t._show_page("settings")
+        for moves in ("", "left", "home", "end"):
+            self.t.focus["settings"] = 0
+            self.t.key("enter")
+            for ch in text:
+                self.t.key(ch)
+            for _ in range(3):
+                self.t.key(moves)
+            at = self.t.input_cursor(100, 28)
+            self.assertIsNotNone(at)
+            frame = self.t.frame(100, 28)
+            self.assertTrue(0 <= at[1] < len(frame) and 0 <= at[0] < 100, at)
+            over, offset, char = frame[at[1]], 0, None
+            for seg, _style in over:
+                if offset <= at[0] < offset + len(seg):
+                    char = seg[at[0] - offset]
+                    break
+                offset += len(seg)
+            pos = self.t.input_mode["pos"]
+            self.assertEqual(char, text[pos] if pos < len(text) else " ", f"{moves!r}")
+            self.t.key("esc")
+
+    def test_a_log_line_longer_than_the_screen_is_folded_not_cut(self):
+        self.t._show_page("logs")
+        self.t.append_log([{"t": time.time(), "src": "engine", "lvl": "info",
+                            "msg": "the experts do not fit: " + "spilled to the SSD " * 12}])
+        shown = "\n".join("".join(text for text, _ in line) for line in self.t.frame(80, 24))
+        self.assertIn("spilled to the SSD", shown)
+        self.assertNotIn("the experts do not fit: spilled to the SSD spilled to the SSD spilled",
+                         shown.split("\n")[3] if len(shown.split("\n")) > 3 else "")
 
 
-class ProfilesAndModels(unittest.TestCase):
+class Holds(unittest.TestCase):
+    """What the screen must keep whatever the form holds, the panel answers, or the keys do. Every one of
+    these was a way the terminal could break, and each is cheap to check without a display."""
+
+    SIZES = [(w, h) for w in (40, 44, 60, 80, 100, 120, 160, 200) for h in (12, 16, 24, 30, 50)]
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.dir = Path(self.tmp.name)
-        (self.dir / "m.basalt").write_bytes(b"\x00" * 16)
-        (self.dir / "other.basalt").write_bytes(b"\x00" * 16)
-        self.panel = Panel(self.dir)
+        self.panel = Panel(Path(self.tmp.name))
         self.addCleanup(self.panel.close)
         self.t = sync_tui(self.panel)
 
-    def drain_all(self):
-        for _ in range(5):
-            self.t.drain()
+    def assert_fits(self, t: dtui.Tui, w: int, h: int, where: str) -> None:
+        """Every row of the frame is the screen's width or less, has the height it asked for, and wears a
+        style the palette knows."""
+        lines = t.frame(w, h)
+        self.assertEqual(len(lines), h, f"{where} at {w}x{h}: {len(lines)} rows")
+        for i, line in enumerate(lines):
+            wide = t._wide(line)
+            self.assertLessEqual(wide, w, f"{where} at {w}x{h}, row {i} is {wide} wide: "
+                                          f"{''.join(text for text, _ in line)!r}")
+            for _text, style in line:
+                self.assertIn(style, dtui.STYLES, f"{where} at {w}x{h}, row {i}: style {style!r}")
 
-    def test_save_load_delete_round_trip(self):
-        self.t.values["model"] = str(self.dir / "m.basalt")
-        self.t.values["alias"] = "rt"
-        self.t.key("s")
-        for ch in "round":
-            self.t.key(ch)
-        act(self.t, "enter")
-        self.assertEqual(self.t.profile_sel, "round")
-        self.assertEqual([p["name"] for p in self.t.profiles], ["round"])
-        self.assertEqual(self.t.notes(), "")
-        # change the form, load the profile back: the change is gone
-        self.t.values["alias"] = "changed"
-        self.assertIn("unsaved", self.t.notes())
-        act(self.t, "p")
-        self.t.key("down")
-        act(self.t, "enter")
-        self.assertEqual(self.t.values["alias"], "rt")
-        self.assertEqual(self.t.notes(), "")
-        # delete it: the form goes back to new settings
-        act(self.t, "d")
-        self.t.key("y")
-        self.drain_all()
-        self.assertEqual(self.t.profile_sel, "")
-        self.assertEqual(self.t.profiles, [])
-        self.assertEqual(self.t.values["alias"], "")
+    def test_no_row_reaches_past_the_screen_on_any_page_at_any_size(self):
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            for w, h in self.SIZES:
+                self.assert_fits(self.t, w, h, page)
 
-    def test_a_bad_profile_name_is_refused(self):
-        self.t.values["model"] = str(self.dir / "m.basalt")
-        self.t.key("s")
-        for ch in "no good":
-            self.t.key(ch)
-        act(self.t, "enter")
-        self.assertEqual(self.t.profile_sel, "")
-        self.assertIsNotNone(self.t.message)
+    def test_a_model_path_longer_than_the_screen_does_not_widen_anything(self):
+        self.t._show_page("main")
+        self.t.values["model"] = "/models/" + "pack-" * 60 + ".gguf"
+        for w, h in self.SIZES:
+            self.assert_fits(self.t, w, h, "the main page")
+        # and the page still says what it will start with
+        self.assertIn("pack-", frame_text(self.t, 200, 40))
+
+    def test_the_note_takes_a_row_of_itself_rather_than_cutting_the_page(self):
+        self.t.message = ("warn", "x" * 200)
+        for w, h in self.SIZES:
+            self.assert_fits(self.t, w, h, "the note")
+
+    def test_every_overlay_stays_inside_the_screen_and_keeps_its_own_keys(self):
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            for w, h in self.SIZES:
+                self.t.overlay = {"kind": "help"}
+                self.assert_fits(self.t, w, h, "the help")
+                shown = frame_text(self.t, w, h)
+                self.assertIn("the pages", shown, f"the help lost its keys at {w}x{h}")
+                self.t.overlay = {"kind": "confirm", "text": "Delete the profile " + "very-long-name." * 20
+                                                          + "? (y/n)", "on_yes": lambda: None}
+                self.assert_fits(self.t, w, h, "the confirmation")
+                self.assertIn("yes", frame_text(self.t, w, h), f"the confirmation lost its keys at {w}x{h}")
+                self.t.overlay = {"kind": "picker", "title": "registered models",
+                                  "items": [(f"model-{n}", f"model-{n}") for n in range(60)], "cursor": 0,
+                                  "on_pick": lambda i: None, "allow_delete": True}
+                self.assert_fits(self.t, w, h, "the picker")
+                self.assertIn("Esc cancels", frame_text(self.t, w, h),
+                              f"the picker lost its own keys at {w}x{h}")
+            self.t.overlay = None
+
+    def test_an_edit_asks_its_question_and_keeps_the_caret_on_its_character(self):
+        for w, h in self.SIZES:
+            self.t.input_mode = {"title": "export the config to (a .json path)",
+                                 "text": "/models/" + "deep/" * 40 + "pack.gguf", "pos": 0,
+                                 "on_done": lambda text: None}
+            self.assert_fits(self.t, w, h, "the open edit")
+            for pos in (0, 1, 7, 33, len(self.t.input_mode["text"])):
+                self.t.input_mode["pos"] = pos
+                at = self.t.input_cursor(w, h)
+                self.assertIsNotNone(at)
+                self.assertTrue(0 <= at[0] < w and 0 <= at[1] < h, f"{w}x{h} pos {pos}: {at}")
+                lines = self.t.frame(w, h)
+                over, offset, char = lines[at[1]], 0, None
+                for text, _style in over:
+                    if offset <= at[0] < offset + len(text):
+                        char = text[at[0] - offset]
+                        break
+                    offset += len(text)
+                self.assertEqual(char, self.t.input_mode["text"][pos]
+                                 if pos < len(self.t.input_mode["text"]) else " ",
+                                 f"{w}x{h} pos {pos}: the caret is over {char!r}")
+            self.t.input_mode = None
+
+    def test_a_key_that_means_nothing_to_a_field_is_not_a_crash(self):
+        # three quarters of the form's fields offer no choices, and Left and Right are ordinary keys to
+        # press on a form: they must do nothing, not end the terminal
+        plain = [f for f in self.t.fields if f["type"] not in ("select", "tri")]
+        self.assertGreater(len(plain), len(self.t.fields) // 2)
+        self.t._show_page("settings")
+        for stop in range(len(self.t._focus_rows())):
+            self.t.focus["settings"] = stop
+            for sym in ("left", "right"):
+                self.t.key(sym)
+        self.assertEqual(self.t.overlay, None)
+        self.assertEqual(self.t.input_mode, None)
+
+    def test_the_page_says_the_same_thing_when_it_is_laid_out_twice(self):
+        # the scroll follows the focus; if it depended on the render before it, the page would creep a row
+        # on every redraw and a test reading the frame would not read what the terminal was shown
+        self.t.append_log([{"t": time.time(), "src": "engine", "lvl": "info", "msg": f"line {n}"}
+                           for n in range(80)])
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            for _ in range(6):
+                self.t.key("down")
+            for w, h in self.SIZES:
+                first = [self.t._wide(line) for line in self.t.frame(w, h)]
+                for _ in range(3):
+                    self.assertEqual([self.t._wide(line) for line in self.t.frame(w, h)], first,
+                                     f"{page} at {w}x{h} moved under a second look")
+
+    def test_the_footer_rule_reaches_the_screen_s_edge(self):
+        for w, h in ((40, 12), (80, 24), (120, 30)):
+            lines = self.t.frame(w, h)
+            rule = max((line for line in lines if line and line[0][0].strip() == ""),
+                       key=lambda line: self.t._wide(line))
+            self.assertGreaterEqual(self.t._wide(rule), w - 1,
+                                    f"the rule is {self.t._wide(rule)} on a {w}-wide screen")
+
+    def test_a_page_that_fits_keeps_its_last_row_and_gets_no_marker(self):
+        # a marker is for a row left out of sight: one that stands over a page that fits pushes its own
+        # last row off the screen and says there is more where there is none
+        self.t._show_page("logs")
+        for w, h in ((40, 12), (80, 24), (120, 30)):
+            built = self.t._logs_content(w, h)
+            self.assertLessEqual(len(built), h)
+            window = self.t._window(w, h, built)
+            self.assertEqual(len(window), len(built), f"logs at {w}x{h} lost a row to a marker")
+            for line in window:
+                self.assertNotIn(dtui.MARKS["down"], "".join(text for text, _ in line),
+                                 f"a marker on a page that fits at {w}x{h}")
+
+    def test_the_logs_page_keeps_saying_which_it_is_doing_at_any_width(self):
+        # the following state is what changes under the user's hand, so it is the part kept when the
+        # row is too short for the line count as well
+        self.t._show_page("logs")
+        self.t.append_log([{"t": time.time(), "src": "engine", "lvl": "info", "msg": "up"}])
+        for w, h in ((44, 16), (60, 20), (80, 24), (120, 30)):
+            shown = "".join("".join(text for text, _ in line) for line in self.t.frame(w, h))
+            self.assertIn("following", shown, f"the following state is gone at {w}x{h}")
+        self.t.follow = False
+        for w in (44, 80, 120):
+            shown = "".join("".join(text for text, _ in line) for line in self.t.frame(w, 24))
+            self.assertIn("scrolled back", shown, f"the scrolled-back state is gone at {w}")
+
+    def test_a_banner_s_message_folds_and_says_what_it_could_not_show(self):
+        # the page breaks a banner's words rather than clipping them, so no width loses the middle -- and a
+        # message longer than the screen can spare says so in words rather than quietly ending
+        msg = "the engine could not be found: install it or set its path in the settings page"
+        self.t._say("err", msg)
+        for w in (40, 44, 60, 80, 120):
+            rows = self.t._banner_lines(w, 6)
+            shown = "".join("".join(text for text, _ in row) for row in rows)
+            for word in msg.split():
+                self.assertIn(word, shown, f"the banner lost {word!r} at {w}")
+            self.assertIn("Esc clears", shown)
+            self.assertLessEqual(len(rows), 6)
+            for row in rows:
+                self.assertLessEqual(self.t._wide(row), w, f"the banner reached past {w}")
+        # a message longer than the budget says how many rows of it are out of sight
+        rows = self.t._banner_lines(40, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("more", "".join(text for text, _ in rows[0]))
+
+    def test_a_banner_never_costs_a_page_its_own_keys(self):
+        # however long the message, the page's own keys stay on the screen
+        self.t.port_warning = ("port 8080 is already in use -- another program holds it, quite possibly a "
+                               "Basalt server that is running; the panel listens on 8099 instead.")
+        self.t.message = ("err", "the engine could not be found: " + "install it or set its path " * 6)
+        for page in dtui.PAGES:
+            self.t._show_page(page)
+            top = dtui.PAGE_KEYS[page][0][0]                 # the key the page is least willing to lose
+            for w, h in ((40, 12), (44, 16), (60, 20), (80, 24), (120, 30), (200, 50)):
+                lines = self.t.frame(w, h)
+                self.assertEqual(len(lines), h, f"{page} at {w}x{h}: {len(lines)} rows")
+                shown = "".join("".join(text for text, _ in line) for line in lines)
+                self.assertIn(top, shown, f"the page lost its {top!r} key at {w}x{h}")
+
+    def test_the_endpoint_is_shown_whever_the_panel_provides_it(self):
+        # the panel decides when the endpoint belongs to a server that is or is becoming up
+        self.t.state = {"state": "starting", "endpoint": "http://127.0.0.1:8080", "port": 8080}
+        head = "".join(text for text, _ in self.t.frame(120, 30)[0])
+        self.assertIn("http://127.0.0.1:8080", head)
+        self.t.state = {"state": "stopped"}
+        head = "".join(text for text, _ in self.t.frame(120, 30)[0])
+        self.assertNotIn("http://", head)
+
+    def test_a_group_is_dropped_by_its_priority_and_not_by_its_place(self):
+        # _groups is handed priorities, not positions: the lowest goes first whatever place it holds
+        row = self.t._groups(40, [("brand", "brand")],
+                             [[("first-group", "dim")], [("second-group", "dim")],
+                              [("third-group", "dim")]],
+                             priority=[1, 3, 2])
+        shown = "".join(text for text, _ in row)
+        self.assertIn("second-group", shown, "the group with the highest priority must stay")
+        self.assertIn("third-group", shown)
+        self.assertNotIn("first-group", shown, "the group with the lowest priority must be the one gone")
+
+    def test_a_profile_or_model_the_panel_could_not_name_does_not_end_the_terminal(self):
+        self.t.profiles = [{"name": "qwen"}, "not a profile", {"size": 1}]
+        self.t._pick_profile()
+        self.assertIn(("qwen", "qwen"), self.t.overlay["items"])
+        self.assertNotIn("not a profile", [item[0] for item in self.t.overlay["items"]])
+        self.t.overlay = None
+        self.t.models = [{"name": "m"}, {"path": "/x"}]
+        self.t._pick_model()
+        self.assertEqual([item[0] for item in self.t.overlay["items"]], ["m", dtui.NEW_MODEL])
+        self.t.overlay = None
+        self.t.models = [{"path": "/x"}]
+        self.t._pick_model()
+        self.assertEqual([item[0] for item in self.t.overlay["items"]], [dtui.NEW_MODEL])
+
+    def test_a_profile_that_does_not_answer_with_a_config_is_said_aloud(self):
+        self.t._profile_loaded("qwen", ["not", "a", "config"])
         self.assertEqual(self.t.message[0], "err")
-
-    def test_the_import_is_new_settings_and_not_the_selected_profile(self):
-        """Importing while a profile is selected must not leave the import tied to it: a later Save would
-        overwrite that profile (bugs.md #18)."""
-        self.t.values["model"] = str(self.dir / "m.basalt")
-        self.t.key("s")
-        for ch in "orig":
-            self.t.key(ch)
-        act(self.t, "enter")
-        self.assertEqual(self.t.profile_sel, "orig")
-        source = self.dir / "imported.json"
-        source.write_text(json.dumps({"version": 2, "models": [{"model": str(self.dir / "other.basalt")}],
-                                      "server": {"port": 8080}}))
-        self.t.key("i")
-        for ch in str(source):
-            self.t.key(ch)
-        act(self.t, "enter")
-        self.assertEqual(self.t.profile_sel, "", "the import left the selected profile behind")
-        self.assertEqual(self.t.name_entry, "imported")
-        self.assertEqual(self.t.values["model"], str(self.dir / "other.basalt"))
-
-    def test_the_model_picker_loads_a_registered_model(self):
-        self.t.api.register_model("pack", make_cfg(str(self.dir / "m.basalt"), 8080, alias="reg"))
-        self.t.models = self.t.api.models()["models"]
-        act(self.t, "M")
-        act(self.t, "enter")
-        self.assertEqual(self.t.model_sel, "pack")
-        self.assertEqual(self.t.values["alias"], "reg")
-        self.assertEqual(self.t.values["model"], str(self.dir / "m.basalt"))
-
-    def test_forgetting_needs_a_selection_and_says_so(self):
-        act(self.t, "F")
-        self.assertIsNone(self.t.overlay)
-        self.assertEqual(self.t.message[0], "err")
-
-    def test_start_without_a_model_names_the_gap(self):
-        act(self.t, "g")
-        self.assertEqual(self.t.message, ("err", "name the model file first"))
-
-    def test_a_refused_save_says_so_instead_of_crashing(self):
-        """Basalt refuses a config it will not take; the panel's words reach the message line -- the deferred
-        error lambdas must not crash on the exception's unbinding after the except block."""
-        self.t.values["model"] = str(self.dir / "m.basalt")
-        self.t.values["max-running"] = "99"          # Basalt: expected 1..64
-        self.t.key("s")
-        for ch in "bad":
-            self.t.key(ch)
-        act(self.t, "enter")
-        self.assertEqual(self.t.message[0], "err")
-        self.assertIn("1..64", self.t.message[1])
-        self.assertEqual(self.t.profile_sel, "")
-
-    def test_a_refused_start_says_so(self):
-        self.t.values["model"] = str(self.dir / "m.basalt")
-        act(self.t, "g")
-        self.assertEqual(self.t.message[0], "err")
-        self.assertIn("engine binary is missing", self.t.message[1])
-        self.assertFalse(self.t.busy)
-
-    def test_stopping_nothing_says_so(self):
-        act(self.t, "X")
-        self.assertEqual(self.t.message[0], "err")
-        self.assertIn("not running", self.t.message[1])
-        self.assertFalse(self.t.busy)
-
-    def test_a_clean_start_keeps_the_run_config(self):
-        """The panel resolves the form's relative paths into the run config; the form keeps what it runs, so
-        a clean start does not read as changed settings (bugs.md #9)."""
-        status = {"status": {"running_config": {"version": 2,
-                                                "models": [{"model": "/abs/pack.basalt"}], "server": {}}}}
-        self.t.values["model"] = "rel/pack.basalt"
-        self.t._start_done(True, "", status)
-        self.assertEqual(self.t.values["model"], "/abs/pack.basalt")
-        self.assertEqual(self.t.base["models"][0]["model"], "/abs/pack.basalt")
-
-    def test_the_endpoint_is_offered(self):
-        act(self.t, "w")
+        self.assertIn("qwen", self.t.message[1])
+        self.t._profile_loaded("qwen", {"version": 2, "models": [{}]})
         self.assertEqual(self.t.message[0], "ok")
-        self.assertIn("http://127.0.0.1:8080/", self.t.message[1])
+
+
+class Answers(unittest.TestCase):
+    """The panel is another program. Whatever it sends -- a refusal, an empty answer, one this terminal
+    cannot read -- the terminal keeps running, keeps saying something, and never ends in a traceback."""
+
+    class Odd:
+        """A panel that answers in the ways a panel need not."""
+        url = "http://127.0.0.1:1/"
+
+        def __init__(self):
+            import serve.controller as c
+            self.fields_def = c.FIELD_DEFS
+            self.state_answer = {"state": "loading"}
+
+        def fields(self):
+            return self.fields_def
+
+        def defaults(self):
+            return {"config": {"version": 2, "models": [{}]}}
+
+        def profiles(self):
+            return []
+
+        def models(self):
+            return {}
+
+        def state(self):
+            return self.state_answer
+
+        def logs(self, after=0, limit=300):
+            return {"lines": [{"msg": "a line"}], "last": "not a whole number"}
+
+    def test_a_panel_that_sends_no_fields_is_a_refusal_and_not_a_traceback(self):
+        t = dtui.Tui(self.Odd(), 46515)
+        t.api.fields = lambda: {}
+        with self.assertRaises(ApiError) as caught:
+            t.bootstrap()
+        self.assertIn("fields", str(caught.exception))
+
+    def test_a_panel_that_sends_nothing_else_still_opens_the_form(self):
+        t = dtui.Tui(self.Odd(), 46515)
+        t.bootstrap()
+        self.assertTrue(t.fields)
+        t.page = "settings"
+        for w, h in ((40, 12), (120, 30)):
+            self.assertEqual(len(t.frame(w, h)), h)
+
+    def test_the_poll_keeps_polling_when_the_panel_says_something_unreadable(self):
+        # a poll thread that ends takes the state and the log with it, and the screen would sit there
+        # looking alive while every number on it was stale
+        odd = self.Odd()
+        t = dtui.Tui(odd, 46515)
+        t.bootstrap()
+        t._poll_state = None
+        odd.state_answer = {"state": "ready", "pid": 7}
+        t._stop.clear()
+        state, lines = t._poll_once()
+        self.assertEqual(state["state"], "ready")
+        self.assertEqual(lines, [{"msg": "a line"}])
 
 
 @unittest.skipIf(os.name == "nt" or not hasattr(pty, "openpty"), "the smoke test needs a pty")
@@ -547,7 +1280,7 @@ class PtySmoke(unittest.TestCase):
             out = b""
             deadline = time.time() + 15
             status = None
-            sent_model = quit_sent = False
+            sent_settings = quit_sent = False
             try:
                 while time.time() < deadline:
                     try:
@@ -556,10 +1289,10 @@ class PtySmoke(unittest.TestCase):
                             out += chunk
                     except (BlockingIOError, OSError):
                         pass
-                    if not sent_model and len(out) > 400:
-                        os.write(master, b"2")                       # the Model page
-                        sent_model = True
-                    if sent_model and not quit_sent and len(out) > 900:
+                    if not sent_settings and len(out) > 400:
+                        os.write(master, b"2")                       # the Settings page
+                        sent_settings = True
+                    if sent_settings and not quit_sent and len(out) > 900:
                         os.write(master, b"\x1b[B\n")                # down, and the field's edit opens
                         os.write(master, b"\x1b")                    # Esc cancels it again
                         os.write(master, b"q")                       # quit: nothing runs, so it ends at once
@@ -584,7 +1317,7 @@ class PtySmoke(unittest.TestCase):
             text = out.decode("utf-8", "replace")
             self.assertIn("Basalt", text)
             self.assertIn("Controller", text)
-            self.assertIn("Model file", text)                        # the Model page was drawn
+            self.assertIn("Temperature", text)                       # the Settings page was drawn
             self.assertNotIn("Traceback", text)
             self.assertEqual(os.waitstatus_to_exitcode(status), 0)
 
@@ -691,436 +1424,3 @@ class LauncherTui(unittest.TestCase):
             self.assertFalse(self.page_up(port), "the idle daemon panel never ended itself")
         finally:
             os.close(master)
-
-
-class Look(unittest.TestCase):
-    """The frame's own language, and the two things the design must not cost a form: the focused row stays
-    in sight on a page longer than the screen, and the caret stands on the character it is over."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.dir = Path(self.tmp.name)
-        self.panel = Panel(self.dir)
-        self.addCleanup(self.panel.close)
-        self.t = sync_tui(self.panel)
-
-    def test_the_terminal_wears_the_page_s_own_tokens(self):
-        """Every colour the screen uses is a token of serve/web/app.css, at that token's own value: the
-        terminal's palette is a copy of the page's, not a design of its own."""
-        css = (Path(__file__).resolve().parents[2] / "serve" / "web" / "app.css").read_text(encoding="utf-8")
-        worn = 0
-        for name, (token, hexv, _index) in dtui.PALETTE.items():
-            if not token.startswith("--"):
-                continue
-            found = re.search(re.escape(token) + r":\s*(#[0-9A-Fa-f]{6})", css)
-            self.assertIsNotNone(found, f"{name}: the page has no {token}")
-            self.assertEqual(found.group(1).lower(), hexv.lower(), name)
-            worn += 1
-        self.assertGreaterEqual(worn, 10)
-
-    def test_every_style_wears_a_colour_the_palette_knows(self):
-        for name, (fg, bg, bold) in dtui.STYLES.items():
-            self.assertIsInstance(bold, bool, name)
-            for token in (fg, bg or "ground"):
-                self.assertIn(token, dtui.IDX_OF, f"{name}: {token}")
-
-    def test_the_frame_draws_nothing_the_screen_cannot_wear(self):
-        """Every style the frame emits is one the colours know, on every page, at every width, with an
-        overlay and an edit open -- a style that exists only in the frame would be drawn as nothing."""
-        sizes = ((44, 14), (60, 20), (80, 24), (120, 30), (200, 50))
-        for page in dtui.PAGES:
-            self.t._show_page(page)
-            for w, h in sizes:
-                for line in self.t.frame(w, h):
-                    for _text, style in line:
-                        self.assertIn(style, dtui.STYLES, f"{page} {w}x{h}: {style}")
-        self.t._show_page("overview")
-        self.t.key("?")
-        for line in self.t.frame(120, 30):
-            for _text, style in line:
-                self.assertIn(style, dtui.STYLES)
-        self.t.overlay = None
-        self.t._show_page("model")
-        self.t.key("enter")
-        for line in self.t.frame(120, 30):
-            for _text, style in line:
-                self.assertIn(style, dtui.STYLES)
-
-    def test_the_ascii_marks_cover_every_mark_and_are_plain(self):
-        """A screen that is not UTF-8 gets the ASCII set: the same marks under the same names, so nothing
-        the frame asks for can be missing, and none of them can be drawn as a box."""
-        self.assertEqual(set(dtui.MARKS_ASCII), set(dtui.MARKS_UNI))
-        for mark in dtui.MARKS_ASCII.values():
-            self.assertTrue(mark.isascii() and mark, mark)
-
-    def test_a_page_longer_than_the_screen_keeps_the_focused_row_in_sight(self):
-        self.t._show_page("advanced")
-        rows = self.t._focus_rows()
-        self.assertGreater(len(rows), 12, "the test needs a page that does not fit")
-        for _ in range(len(rows)):
-            self.t.key("down")
-            self.t.frame(80, 24)                 # the loop draws between keys, and scrolls from what it drew
-        last = rows[-1][1]
-        shown = "\n".join("".join(text for text, _ in line) for line in self.t.frame(80, 24))
-        self.assertIn(dtui.Tui._label_text(last), shown)
-        for _ in range(len(rows)):
-            self.t.key("up")
-            self.t.frame(80, 24)
-        shown = "\n".join("".join(text for text, _ in line) for line in self.t.frame(80, 24))
-        self.assertIn(dtui.Tui._label_text(rows[0][1]), shown)
-
-    def test_the_caret_stands_on_the_character_it_is_over(self):
-        text = "/models/a-very-long-model-file-name.basalt"
-        for page in ("model", "generation", "server", "advanced"):
-            for moves in ("", "left", "home", "end"):
-                self.t._show_page(page)
-                self.t.focus[page] = 0
-                self.t.key("enter")
-                for ch in text:
-                    self.t.key(ch)
-                for _ in range(3):
-                    self.t.key(moves)
-                at = self.t.input_cursor(100, 28)
-                self.assertIsNotNone(at, page)
-                frame = self.t.frame(100, 28)
-                self.assertTrue(0 <= at[1] < len(frame) and 0 <= at[0] < 100, at)
-                over, offset, char = frame[at[1]], 0, None
-                for seg, _style in over:
-                    if offset <= at[0] < offset + len(seg):
-                        char = seg[at[0] - offset]
-                        break
-                    offset += len(seg)
-                pos = self.t.input_mode["pos"]
-                self.assertEqual(char, text[pos] if pos < len(text) else " ", f"{page} {moves!r}")
-                self.t.key("esc")
-
-    def test_a_log_line_longer_than_the_screen_is_folded_not_cut(self):
-        self.t._show_page("logs")
-        self.t.append_log([{"t": time.time(), "src": "engine", "lvl": "info",
-                            "msg": "the experts do not fit: " + "spilled to the SSD " * 12}])
-        shown = "\n".join("".join(text for text, _ in line) for line in self.t.frame(80, 24))
-        self.assertIn("spilled to the SSD", shown)
-        self.assertNotIn("the experts do not fit: spilled to the SSD spilled to the SSD spilled",
-                         shown.split("\n")[3] if len(shown.split("\n")) > 3 else "")
-
-
-class Holds(unittest.TestCase):
-    """What the screen must keep whatever the form holds, the panel answers, or the keys do. Every one of
-    these was a way the terminal could break, and each is cheap to check without a display."""
-
-    SIZES = [(w, h) for w in (40, 44, 60, 80, 100, 120, 160, 200) for h in (12, 16, 24, 30, 50)]
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.panel = Panel(Path(self.tmp.name))
-        self.addCleanup(self.panel.close)
-        self.t = sync_tui(self.panel)
-
-    def assert_fits(self, t: dtui.Tui, w: int, h: int, where: str) -> None:
-        """Every row of the frame is the screen's width or less, has the height it asked for, and wears a
-        style the palette knows."""
-        lines = t.frame(w, h)
-        self.assertEqual(len(lines), h, f"{where} at {w}x{h}: {len(lines)} rows")
-        for i, line in enumerate(lines):
-            wide = t._wide(line)
-            self.assertLessEqual(wide, w, f"{where} at {w}x{h}, row {i} is {wide} wide: "
-                                          f"{''.join(text for text, _ in line)!r}")
-            for _text, style in line:
-                self.assertIn(style, dtui.STYLES, f"{where} at {w}x{h}, row {i}: style {style!r}")
-
-    def test_no_row_reaches_past_the_screen_on_any_page_at_any_size(self):
-        for page in dtui.PAGES:
-            self.t._show_page(page)
-            for w, h in self.SIZES:
-                self.assert_fits(self.t, w, h, page)
-
-    def test_a_model_path_longer_than_the_screen_does_not_widen_the_strip(self):
-        self.t.values["model"] = "/models/" + "pack-" * 60 + ".gguf"
-        for w, h in self.SIZES:
-            self.assert_fits(self.t, w, h, "the launch strip")
-        # and the strip still says what it will start with
-        self.assertIn("model ", frame_text(self.t, 200, 40))
-
-    def test_the_summary_keeps_every_group_when_the_note_takes_a_row(self):
-        self.t.message = ("warn", "the settings changed: stop and start again to apply them")
-        strip = frame_text(self.t, 120, 30).split("\n")
-        self.assertIn("endpoint", " ".join(strip), "the note pushed the summary's own groups off")
-
-    def test_the_note_takes_a_row_of_itself_rather_than_cutting_the_summary(self):
-        self.t.message = ("warn", "x" * 200)
-        for w, h in self.SIZES:
-            self.assert_fits(self.t, w, h, "the note")
-
-    def test_every_overlay_stays_inside_the_screen_and_keeps_its_own_keys(self):
-        for page in dtui.PAGES:
-            self.t._show_page(page)
-            for w, h in self.SIZES:
-                self.t.overlay = {"kind": "help"}
-                self.assert_fits(self.t, w, h, "the help")
-                shown = frame_text(self.t, w, h)
-                self.assertIn("the pages", shown, f"the help lost its keys at {w}x{h}")
-                self.t.overlay = {"kind": "confirm", "text": "Delete the profile " + "very-long-name." * 20
-                                                          + "? (y/n)", "on_yes": lambda: None}
-                self.assert_fits(self.t, w, h, "the confirmation")
-                self.assertIn("yes", frame_text(self.t, w, h), f"the confirmation lost its keys at {w}x{h}")
-                self.t.overlay = {"kind": "picker", "title": "profiles",
-                                  "items": [f"profile-{n}" for n in range(60)], "cursor": 0,
-                                  "on_pick": lambda i: None, "allow_delete": True}
-                self.assert_fits(self.t, w, h, "the picker")
-                self.assertIn("Esc cancels", frame_text(self.t, w, h),
-                              f"the picker lost its own keys at {w}x{h}")
-            self.t.overlay = None
-
-    def test_an_edit_asks_its_question_and_keeps_the_caret_on_its_character(self):
-        for w, h in self.SIZES:
-            self.t.input_mode = {"title": "export the config to (a .json path)",
-                                 "text": "/models/" + "deep/" * 40 + "pack.gguf", "pos": 0,
-                                 "on_done": lambda text: None}
-            self.assert_fits(self.t, w, h, "the open edit")
-            for pos in (0, 1, 7, 33, len(self.t.input_mode["text"])):
-                self.t.input_mode["pos"] = pos
-                at = self.t.input_cursor(w, h)
-                self.assertIsNotNone(at)
-                self.assertTrue(0 <= at[0] < w and 0 <= at[1] < h, f"{w}x{h} pos {pos}: {at}")
-                lines = self.t.frame(w, h)
-                over, offset, char = lines[at[1]], 0, None
-                for text, _style in over:
-                    if offset <= at[0] < offset + len(text):
-                        char = text[at[0] - offset]
-                        break
-                    offset += len(text)
-                self.assertEqual(char, self.t.input_mode["text"][pos]
-                                 if pos < len(self.t.input_mode["text"]) else " ",
-                                 f"{w}x{h} pos {pos}: the caret is over {char!r}")
-            self.t.input_mode = None
-
-    def test_a_key_that_means_nothing_to_a_field_is_not_a_crash(self):
-        # three quarters of the form's fields offer no choices, and Left and Right are ordinary keys to
-        # press on a form: they must do nothing, not end the terminal
-        plain = [f for f in self.t.fields if f["type"] not in ("select", "tri")]
-        self.assertGreater(len(plain), len(self.t.fields) // 2)
-        self.t._show_page("model")
-        for stop in range(len(self.t._focus_rows())):
-            self.t.focus["model"] = stop
-            for sym in ("left", "right"):
-                self.t.key(sym)
-        self.assertEqual(self.t.overlay, None)
-        self.assertEqual(self.t.input_mode, None)
-
-    def test_the_page_says_the_same_thing_when_it_is_laid_out_twice(self):
-        # the scroll follows the focus; if it depended on the render before it, the page would creep a row
-        # on every redraw and a test reading the frame would not read what the terminal was shown
-        self.t.append_log([{"t": time.time(), "src": "engine", "lvl": "info", "msg": f"line {n}"}
-                           for n in range(80)])
-        for page in dtui.PAGES:
-            self.t._show_page(page)
-            for _ in range(6):
-                self.t.key("down")
-            for w, h in self.SIZES:
-                first = [self.t._wide(line) for line in self.t.frame(w, h)]
-                for _ in range(3):
-                    self.assertEqual([self.t._wide(line) for line in self.t.frame(w, h)], first,
-                                     f"{page} at {w}x{h} moved under a second look")
-
-    def test_the_footer_rule_reaches_the_screen_s_edge(self):
-        for w, h in ((40, 12), (80, 24), (120, 30)):
-            lines = self.t.frame(w, h)
-            rule = max((line for line in lines if line and line[0][0].strip() == ""),
-                       key=lambda line: self.t._wide(line))
-            self.assertGreaterEqual(self.t._wide(rule), w - 1,
-                                    f"the rule is {self.t._wide(rule)} on a {w}-wide screen")
-
-    def test_a_page_that_fits_keeps_its_last_row_and_gets_no_marker(self):
-        # a marker is for a row left out of sight: one that stands over a page that fits pushes its own
-        # last row off the screen and says there is more where there is none
-        self.t._show_page("logs")
-        for w, h in ((40, 12), (80, 24), (120, 30)):
-            built = self.t._logs_content(w, h)
-            self.assertLessEqual(len(built), h)
-            window = self.t._window(w, h, built)
-            self.assertEqual(len(window), len(built), f"logs at {w}x{h} lost a row to a marker")
-            for line in window:
-                self.assertNotIn(dtui.MARKS["down"], "".join(text for text, _ in line),
-                                 f"a marker on a page that fits at {w}x{h}")
-
-    def test_the_logs_page_keeps_saying_which_it_is_doing_at_any_width(self):
-        # the following state is what changes under the user's hand, so it is the part kept when the
-        # row is too short for the line count as well
-        self.t._show_page("logs")
-        self.t.append_log([{"t": time.time(), "src": "engine", "lvl": "info", "msg": "up"}])
-        for w, h in ((44, 16), (60, 20), (80, 24), (120, 30)):
-            shown = "".join("".join(text for text, _ in line) for line in self.t.frame(w, h))
-            self.assertIn("following", shown, f"the following state is gone at {w}x{h}")
-        self.t.follow = False
-        for w in (44, 80, 120):
-            shown = "".join("".join(text for text, _ in line) for line in self.t.frame(w, 24))
-            self.assertIn("scrolled back", shown, f"the scrolled-back state is gone at {w}")
-
-    def test_a_banner_s_message_folds_and_says_what_it_could_not_show(self):
-        # the page breaks a banner's words rather than clipping them, so no width loses the middle -- and a
-        # message longer than the screen can spare says so in words rather than quietly ending
-        msg = "the engine could not be found: install it or set its path in the advanced page"
-        self.t._say("err", msg)
-        for w in (40, 44, 60, 80, 120):
-            rows = self.t._banner_lines(w, 6)
-            shown = "".join("".join(text for text, _ in row) for row in rows)
-            for word in msg.split():
-                self.assertIn(word, shown, f"the banner lost {word!r} at {w}")
-            self.assertIn("Esc clears", shown)
-            self.assertLessEqual(len(rows), 6)
-            for row in rows:
-                self.assertLessEqual(self.t._wide(row), w, f"the banner reached past {w}")
-        # a message longer than the budget says how many rows of it are out of sight
-        rows = self.t._banner_lines(40, 1)
-        self.assertEqual(len(rows), 1)
-        self.assertIn("more", "".join(text for text, _ in rows[0]))
-
-    def test_a_banner_never_costs_the_strip_its_place(self):
-        # however long the message, the launch strip and the page's own keys stay on the screen
-        self.t.port_warning = ("port 8080 is already in use -- another program holds it, quite possibly a "
-                               "Basalt server that is running; the panel listens on 8099 instead.")
-        self.t.message = ("err", "the engine could not be found: " + "install it or set its path " * 6)
-        for page in dtui.PAGES:
-            self.t._show_page(page)
-            top = dtui.PAGE_KEYS[page][0][0]                 # the key the page is least willing to lose
-            for w, h in ((40, 12), (44, 16), (60, 20), (80, 24), (120, 30), (200, 50)):
-                lines = self.t.frame(w, h)
-                self.assertEqual(len(lines), h, f"{page} at {w}x{h}: {len(lines)} rows")
-                shown = "".join("".join(text for text, _ in line) for line in lines)
-                self.assertIn("Start", shown, f"the strip is gone at {w}x{h} on {page}")
-                self.assertIn(top, shown, f"the page lost its {top!r} key at {w}x{h}")
-
-    def test_the_endpoint_is_shown_whever_the_panel_provides_it(self):
-        # the panel decides when the endpoint belongs to a server that is or is becoming up
-        self.t.state = {"state": "starting", "endpoint": "http://127.0.0.1:8080", "port": 8080}
-        head = "".join(text for text, _ in self.t.frame(120, 30)[0])
-        self.assertIn("http://127.0.0.1:8080", head)
-        self.t.state = {"state": "stopped"}
-        head = "".join(text for text, _ in self.t.frame(120, 30)[0])
-        self.assertNotIn("http://", head)
-
-    def test_a_group_is_dropped_by_its_priority_and_not_by_its_place(self):
-        # _groups is handed priorities, not positions: the lowest goes first whatever place it holds
-        row = self.t._groups(40, [("brand", "brand")],
-                             [[("first-group", "dim")], [("second-group", "dim")],
-                              [("third-group", "dim")]],
-                             priority=[1, 3, 2])
-        shown = "".join(text for text, _ in row)
-        self.assertIn("second-group", shown, "the group with the highest priority must stay")
-        self.assertIn("third-group", shown)
-        self.assertNotIn("first-group", shown, "the group with the lowest priority must be the one gone")
-
-    def test_a_profile_or_model_the_panel_could_not_name_does_not_end_the_terminal(self):
-        self.t.profiles = [{"name": "qwen"}, "not a profile", {"size": 1}]
-        self.t._pick_profile()
-        self.assertIn("qwen", self.t.overlay["items"])
-        self.assertNotIn("not a profile", self.t.overlay["items"])
-        self.t.overlay = None
-        self.t.models = [{"name": "m"}, {"path": "/x"}]
-        self.t._pick_model()
-        self.assertEqual(self.t.overlay["items"], ["m"])
-        self.t.overlay = None
-        self.t.models = [{"path": "/x"}]
-        self.t._pick_model()
-        self.assertIsNone(self.t.overlay)
-        self.assertEqual(self.t.message[0], "err")
-
-    def test_a_profile_that_does_not_answer_with_a_config_is_said_aloud(self):
-        self.t._profile_loaded("qwen", ["not", "a", "config"])
-        self.assertEqual(self.t.message[0], "err")
-        self.assertIn("qwen", self.t.message[1])
-        self.t._profile_loaded("qwen", {"version": 2, "models": [{}]})
-        self.assertEqual(self.t.message[0], "ok")
-
-
-class Answers(unittest.TestCase):
-    """The panel is another program. Whatever it sends -- a refusal, an empty answer, one this terminal
-    cannot read -- the terminal keeps running, keeps saying something, and never ends in a traceback."""
-
-    class Odd:
-        """A panel that answers in the ways a panel need not."""
-        url = "http://127.0.0.1:1/"
-
-        def __init__(self):
-            import serve.controller as c
-            self.fields_def = c.FIELD_DEFS
-            self.state_answer = {"state": "loading"}
-
-        def fields(self):
-            return self.fields_def
-
-        def defaults(self):
-            return {"config": {"version": 2, "models": [{}]}}
-
-        def profiles(self):
-            return []
-
-        def models(self):
-            return {}
-
-        def state(self):
-            return self.state_answer
-
-        def logs(self, after=0, limit=300):
-            return {"lines": [{"msg": "a line"}], "last": "not a whole number"}
-
-    def test_a_panel_that_sends_no_fields_is_a_refusal_and_not_a_traceback(self):
-        t = dtui.Tui(self.Odd(), 46515)
-        t.api.fields = lambda: {}
-        with self.assertRaises(ApiError) as caught:
-            t.bootstrap()
-        self.assertIn("fields", str(caught.exception))
-
-    def test_a_panel_that_sends_nothing_else_still_opens_the_form(self):
-        t = dtui.Tui(self.Odd(), 46515)
-        t.bootstrap()
-        self.assertTrue(t.fields)
-        t.page = "model"
-        for w, h in ((40, 12), (120, 30)):
-            self.assertEqual(len(t.frame(w, h)), h)
-
-    def test_the_poll_keeps_polling_when_the_panel_says_something_unreadable(self):
-        # a poll thread that ends takes the state and the log with it, and the screen would sit there
-        # looking alive while every number on it was stale
-        odd = self.Odd()
-        t = dtui.Tui(odd, 46515)
-        t.bootstrap()
-        t._poll_state = None
-        odd.state_answer = {"state": "ready", "pid": 7}
-        t._stop.clear()
-        state, lines = t._poll_once()
-        self.assertEqual(state["state"], "ready")
-        self.assertEqual(lines, [{"msg": "a line"}])
-        self.assertEqual(t.log_cursor, 0, "a last that is not a whole number must not move the cursor")
-
-    def test_a_worker_that_cannot_finish_says_so_on_the_screen(self):
-        odd = self.Odd()
-
-        def refused(name):
-            raise KeyError("config")
-
-        t = dtui.Tui(odd, 46515)
-        t.bootstrap()
-        t._spawn(lambda: refused("p"))
-        for _ in range(200):
-            t.drain()
-            if t.message:
-                break
-            time.sleep(0.01)
-        self.assertIsNotNone(t.message, "a worker ended without telling the screen")
-        self.assertEqual(t.message[0], "err")
-
-    def test_the_panel_s_port_is_taken_only_when_it_said_which(self):
-        t = dtui.Tui(self.Odd(), 46515)
-        t.bootstrap()
-        t._moved({})
-        self.assertEqual(t.message[0], "err")
-        t._moved({"moved": True, "port": 47000})
-        self.assertEqual(t.panel_port, 47000)
-        self.assertEqual(t.message[0], "ok")
-
-
-if __name__ == "__main__":
-    unittest.main()

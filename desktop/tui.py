@@ -1,21 +1,29 @@
-"""Basalt Controller -- the terminal: the control panel's form, profiles, lifecycle and log in a curses screen,
-over the same loopback API the web page and the native window use.
+"""Basalt Controller -- the terminal: the model, the context, the parallel requests and the server.
 
-Design: the window's own logic in a terminal -- the panel's field definitions (/api/fields) as the single source
-of the form, desktop/forms.py for every mapping and warning the window does, the same six pages (Overview, Model,
-Generation, Server, Advanced, Logs), and the same contract: attaching to a panel that already runs on this PC,
-or starting one as its daemon; quitting the terminal leaves the panel and the server it started on. The model and
-the frame below are plain Python -- a test drives them without a display; only run() needs a terminal.
+Design: the screen is built around what a run needs and nothing else. The Main page carries the three
+decisions -- which model, at what context, with how many requests in parallel -- each one row that
+Left/Right changes and Enter lists or types, and under them the server's Start and Stop. Everything else
+lives on the Settings page: the rest of the form in its groups, the registry, the profiles, import and
+export, and the panel's port; the Logs page follows the server's output like a terminal. The panel's field
+definitions (/api/fields) remain the single source of the form, desktop/forms.py every mapping the window
+does, and the contract is the window's: attaching to a panel that already runs on this PC, or starting one
+as its daemon; quitting the terminal leaves the panel and the server it started on. The model and the frame
+below are plain Python -- a test drives them without a display; only run() needs a terminal.
+
+Defaults are preserved per model: picking a registered model loads its stored config exactly -- the
+settings its dedicated run script uses. The terminal opens on the running server's config when one runs,
+else on the model it last opened on (remembered in the panel's data dir, tui.json), else on the first
+registered model, else on the machine's defaults.
 
 Keys (also on the help page, ?):
-  Tab            next page                1..6         jump to a page
-  Up / Down      move between rows        Enter        edit a field, pick a row
-  Left / Right   cycle a select's options Esc          close an overlay, cancel an edit, clear a message
-  PgUp / PgDn    move a page at a time    f            the log follows again
-  p / s / d      profile: pick / save / delete          i / o   import / export a config file
-  M / R / F      registered model: pick / register / forget
-  g / X          start / stop the server                m         move the panel's port
-  w              the endpoint, to open in a browser     q         quit
+  Tab / 1-3      Main, Settings, Logs     Up / Down    move between rows
+  Enter          act on the focused row: pick a model, type a value, start, stop
+  Left / Right   flip the model, step the context and the parallel requests, cycle a select
+  s / x          start / stop the server, from any page
+  PgUp / PgDn    move a page at a time    Esc          close, cancel, clear
+  q              quit (the panel and its server stay on)     ?   this help
+  Settings page: p/S/d profiles, M/R/F registered models, i/o import/export, m the panel's port
+  Logs page:     Up/Down scroll, f follows again
 
 Look: the page's own, in the terminal's terms. serve/web/app.css states Basalt's tokens and PALETTE below
 carries each one at the 256-colour entry nearest it; the marks are the ones every monospace font a terminal
@@ -31,6 +39,7 @@ import re
 import threading
 import time
 import unicodedata
+from pathlib import Path
 
 from . import forms
 from .api import Api, ApiError
@@ -43,31 +52,56 @@ PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 STATE_TEXT = {"stopped": "Stopped", "starting": "Starting", "loading": "Loading", "ready": "Ready",
               "stopping": "Stopping", "failed": "Failed", "offline": "Panel offline"}
 RUNNING_STATES = ("starting", "loading", "ready", "stopping")
-PAGES = ("overview", "model", "generation", "server", "advanced", "logs")
-PAGE_TITLES = {"overview": "Overview", "model": "Model", "generation": "Generation",
-               "server": "Server", "advanced": "Advanced", "logs": "Logs"}
-GROUP_TITLES = {"model": "Model", "sample": "Generation", "server": "Server",
-                "mem": "Memory and cache", "draft": "Drafting and prompt"}
-PAGE_GROUPS = {"model": ("model",), "generation": ("sample",), "server": ("server",),
-               "advanced": ("mem", "draft")}
-# The keys each page answers to, and what the screen keeps when it is too narrow for all of them: the
-# keys that move and the one that lists them all stay, and the page's own actions are what a narrow
-# screen gives up first.
-MOVE = [("Up/Down move", 5), ("Enter edit", 5), ("Left/Right cycle", 5)]
-HELP = [("? help", 4)]
-ACT = [("p profile", 2), ("s save", 2), ("d delete", 2), ("i import", 2), ("o export", 2),
-       ("M models", 2), ("R register", 2), ("F forget", 2), ("g start", 3), ("X stop", 3), ("m port", 2)]
-PAGE_KEYS = {
-    "overview": [("p profile", 3), ("s save", 3), ("d delete", 3), ("i import", 2), ("o export", 2),
-                 ("M models", 3), ("R register", 2), ("F forget", 2), ("g start", 4), ("X stop", 4),
-                 ("m port", 2)] + HELP,
-    "model": MOVE + [("p profile", 2), ("s save", 3), ("g start", 4), ("X stop", 4)] + HELP,
-    "generation": MOVE + [("p profile", 2), ("s save", 3), ("g start", 4), ("X stop", 4)] + HELP,
-    "server": MOVE + [("p profile", 2), ("s save", 3), ("m port", 4)] + HELP,
-    "advanced": MOVE + [("p profile", 2), ("s save", 3), ("g start", 4), ("X stop", 4)] + HELP,
-    "logs": [("Up/Down scroll", 5), ("f follow", 5), ("p profile", 2), ("s save", 3), ("g start", 4),
-             ("X stop", 4)] + HELP,
+
+# --- the pages --------------------------------------------------------------------------------------
+PAGES = ("main", "settings", "logs")
+PAGE_TITLES = {"main": "Main", "settings": "Settings", "logs": "Logs"}
+PAGE_SUBS = {
+    "main": "The model, the context, the parallel requests, and the server",
+    "settings": "Every other setting, the registry, the profiles and the panel",
+    "logs": "The managed server's output, newest last",
 }
+# The main page's rows, in focus order: the three decisions, then the server's two actions.
+MAIN_ROWS = ("model", "context", "parallel", "start", "stop")
+# The form keys the main page carries; the settings page shows every field but these.
+MAIN_FIELDS = ("model", "max-context", "max-running")
+# The settings page's groups, in the order the page lists them.
+SETTINGS_GROUPS = {"model": "Model & hardware", "sample": "Generation", "server": "Server",
+                   "mem": "Memory and cache", "draft": "Drafting and prompt"}
+# The context sizes Left/Right step through: the sizes the run scripts and the docs name, from the
+# smallest a conversation is worth to the largest the KV cache is asked to hold.
+CONTEXT_LADDER = (16384, 32768, 65536, 131072, 262144, 524288, 1048576)
+PARALLEL_MAX = 64                  # Basalt's own bound on the request slots (RUNNING_MAX)
+NEW_MODEL = "Point at a model file..."
+PROFILE_NEW = "New settings (not saved)"
+# The keys each page's footer line carries, and what the screen keeps when it is too narrow for all of
+# them: the rank says what leaves first, and the page's own actions are what a narrow screen gives up.
+PAGE_KEYS = {
+    "main": [("Up/Down move", 6), ("Enter act", 6), ("Left/Right change", 5), ("s start", 5), ("x stop", 5),
+             ("Tab pages", 4), ("? help", 4), ("q quit", 3)],
+    "settings": [("Up/Down move", 6), ("Enter edit", 6), ("p/S/d profiles", 5), ("M/R/F models", 5),
+                 ("s start", 5), ("x stop", 5), ("Left/Right cycle", 4), ("i/o import/export", 3),
+                 ("m port", 3), ("? help", 4)],
+    "logs": [("Up/Down scroll", 5), ("f follow", 5), ("s start", 4), ("x stop", 4), ("? help", 4)],
+}
+# The help page's own rows: the key, and what it does, in the order a reader looks for them.
+HELP = [
+    ("Tab / 1-3", "the pages: Main, Settings, Logs"),
+    ("Up / Down", "move between rows"),
+    ("Enter", "act: pick a model, type a value, start, stop"),
+    ("Left / Right", "flip the model, step the context and the requests, cycle a select"),
+    ("s / x", "start / stop the server, from any page"),
+    ("PgUp / PgDn", "move a page at a time"),
+    ("Esc", "close, cancel, clear"),
+    ("?", "this help"),
+    ("q", "quit (the panel and its server stay on)"),
+    ("p / S / d", "Settings: profile pick, save as, delete"),
+    ("M / R / F", "Settings: registered model pick, register, forget"),
+    ("i / o", "Settings: import / export a config file"),
+    ("m", "Settings: move the panel's port"),
+    ("w", "the endpoint"),
+    ("f", "Logs: the log follows again"),
+]
 
 
 # --- the design: Basalt's own tokens, marks and styles ------------------------------------------
@@ -98,10 +132,10 @@ IDX_OF = {name: entry[2] for name, entry in PALETTE.items()}
 # plain ASCII instead, so nothing is ever drawn as a question mark.
 MARKS_UNI = {"rule": "─", "vbar": "│", "tl": "┌", "tr": "┐", "bl": "└", "br": "┘", "bar": "│",
              "dot": "●", "ring": "○", "full": "█", "empty": "░", "ok": "●", "warn": "▲", "err": "×",
-             "down": "↓", "up": "↑", "dash": "—", "mark": "■", "sep": "·"}
+             "down": "↓", "up": "↑", "left": "←", "right": "→", "dash": "—", "mark": "■", "sep": "·"}
 MARKS_ASCII = {"rule": "-", "vbar": "|", "tl": "+", "tr": "+", "bl": "+", "br": "+", "bar": ">",
                "dot": "*", "ring": "o", "full": "#", "empty": ".", "ok": "*", "warn": "!", "err": "x",
-               "down": "v", "up": "^", "dash": "--", "mark": "#", "sep": "."}
+               "down": "v", "up": "^", "left": "<", "right": ">", "dash": "--", "mark": "#", "sep": "."}
 
 
 def _marks() -> dict:
@@ -163,20 +197,13 @@ for _name in ("text", "dim", "head", "title", "accent", "ok", "warn", "err", "ma
     STYLES[f"sel::{_name}"] = (_fg, "raised", _bold)
 del _name, _fg, _bg, _bold
 
-# A page's own words, as serve/web/controller.html states them beside each heading.
-PAGE_SUBS = {
-    "model": "Which pack runs, on which cards, at what context",
-    "generation": "Sampling and reasoning, for every request this server answers",
-    "server": "The address Basalt listens on. Loopback by default",
-    "advanced": "Memory, caching, drafting, and what an imported file keeps beyond the form",
-    "logs": "The managed server's output, newest last",
-}
 # The state pill's colour and dot, from the page's .ctl-status
 STATE_PILL = {"ready": ("pill-ok", "ok"), "failed": ("pill-err", "err"), "offline": ("pill-off", "ring"),
               "loading": ("pill-warn", "warn"), "starting": ("pill-warn", "warn"),
               "stopping": ("pill-warn", "warn")}
 STATE_STYLE = {"ready": "ok", "failed": "err", "offline": "err", "loading": "warn", "starting": "warn",
                "stopping": "warn"}
+
 
 # --- measuring: what a terminal's grid counts -------------------------------------------------
 #
@@ -237,6 +264,19 @@ def _edit_window(text: str, index: int, room: int) -> tuple:
     return _cut(shown, room), _cells(shown[:max(0, index - start)])
 
 
+def _int_or_none(text) -> int | None:
+    """A whole number as the screen holds it, or None: the form's fields are strings until they parse."""
+    try:
+        return int(str(text).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _num(text) -> str:
+    """A whole number with thousands separators, for the screen; anything else as it stands."""
+    n = _int_or_none(text)
+    return f"{n:,}" if n is not None else str(text)
+
 class Tui:
     """The terminal UI's model: one config object the form edits, the panel's state behind it, the keys that
     drive both. Everything here is plain Python; run() is the only part that needs a terminal."""
@@ -256,14 +296,16 @@ class Tui:
         self.model_info: dict | None = None
         self.profiles: list[dict] = []
         self.models: list[dict] = []
-        self.model_sel = ""                       # the registered model the dropdown stands on
+        self.model_sel = ""                       # the registered model the form stands on; "" is none
+        self.reg_defaults: dict[str, str] = {}    # the context and the requests the opened config carries
         self.state: dict = {"state": "stopped"}
+        self.data_dir = ""                        # the panel's data dir, from its first answer
         self.log_lines: list[dict] = []
         self.recent: list[dict] = []
         self.log_cursor = 0
         self.log_scroll = 0                       # the log page's top offset; follow parks it at the bottom
         self.follow = True
-        self.page = "overview"
+        self.page = "main"
         self.focus: dict[str, int] = {p: 0 for p in PAGES}
         self.overlay: dict | None = None          # the open picker/confirm/help, or None
         self.input_mode: dict | None = None       # the open text edit: title, text, pos, on_done
@@ -273,11 +315,13 @@ class Tui:
         self.busy = False
         self.quit_requested = False
         self.scroll: dict[str, int] = {p: 0 for p in PAGES}   # a long page's top row; 0 opens at the top
-        self._line_of: dict[int, int] = {}       # where the last render put each focus stop, for scrolling
+        self._touched = False                     # the user has edited the form since it opened
+        self._opened = False                      # the first real state has been answered
+        self._line_of: dict[int, int] = {}        # where the last render put each focus stop, for scrolling
         self._line_of_page = ""
-        self._label_w_of_page = 0                # the label column the last render used, for a hint's indent
-        self._hint_stop: int | None = None       # the focus stop the last render put a hint under
-        self._hint_rows = 0                      # and how many rows that hint took
+        self._label_w_of_page = 0                 # the label column the last render used, for a hint's indent
+        self._hint_stop: int | None = None        # the focus stop the last render put a hint under
+        self._hint_rows = 0                       # and how many rows that hint took
         self.lock = threading.Lock()
         self.inbox: queue.Queue = queue.Queue()
         self._stop = threading.Event()
@@ -320,6 +364,10 @@ class Tui:
     def _say(self, kind: str, text: str) -> None:
         self.message = (kind, text)
 
+    def _edit(self) -> None:
+        """The form is the user's now: the opening's own pick must not land on top of it."""
+        self._touched = True
+
     def shutdown(self) -> None:
         self._stop.set()
 
@@ -339,7 +387,9 @@ class Tui:
             return default
 
     def bootstrap(self) -> None:
-        """What every view opens with: the fields, the machine's defaults, the profiles and the registry."""
+        """What every view opens with: the fields, the machine's defaults, the profiles and the registry.
+        Which model the form stands on is decided by the panel's first answer: the running server's config,
+        the remembered model, or the first registered one (_first_state)."""
         # the fields are what the whole form is built from: a panel that sends none has nothing to edit
         fields = self._asked("the fields to edit", self.api.fields)
         if not isinstance(fields, list) or not fields:
@@ -430,6 +480,49 @@ class Tui:
         cp = st.get("controller_port")
         if isinstance(cp, int) and cp > 0:
             self.panel_port = cp
+        if st.get("data_dir"):
+            self.data_dir = str(st["data_dir"])
+        # the form opens once, on the panel's first real answer -- the placeholder and a panel that is
+        # offline carry neither key, and a user who edits before the answer lands keeps their own form
+        if not self._opened and ("controller_port" in st or "data_dir" in st):
+            self._opened = True
+            if not self._touched:
+                self._first_state(st)
+
+    def _first_state(self, st: dict) -> None:
+        """What the form stands on when it opens. A running server's own config is the truth of the
+        moment, so it comes first; else the model the terminal last opened on, remembered in the data
+        dir; else the first registered model -- whose stored settings are the ones its run script uses;
+        else the machine's defaults, which the form already holds."""
+        entry = None
+        rc = st.get("running_config")
+        if isinstance(rc, dict):
+            models = rc.get("models")
+            if isinstance(models, list) and models and isinstance(models[0], dict):
+                entry = models[0]
+        if entry is not None and (str(entry.get("model") or "").strip()
+                                  or str(entry.get("alias") or "").strip()):
+            self._apply_config(rc)
+            path = str(entry.get("model") or "")
+            for m in self.models:
+                cfg = m.get("config") if isinstance(m, dict) else None
+                packed = (cfg.get("models") or [{}]) if isinstance(cfg, dict) else []
+                if (path and isinstance(packed[0], dict)
+                        and str(packed[0].get("model") or "") == path):
+                    self.model_sel = str(m.get("name") or "")
+                    self.reg_defaults = {}
+                    self._capture_defaults(cfg)
+                    break
+            else:
+                self._capture_defaults(rc)
+            self._schedule_info()
+            self._say("ok", "the form opens on the running server's settings")
+            return
+        names = self._registered_names()
+        remembered = self._read_memory()
+        name = remembered if remembered in names else (names[0] if names else "")
+        if name:
+            self._load_model_config(name, announce=True, remember=False)
 
     def append_log(self, lines: list[dict]) -> None:
         self.log_lines.extend(lines)
@@ -437,12 +530,58 @@ class Tui:
         self.recent.extend(lines)
         del self.recent[:-RECENT_MAX]
 
+    # --- the model's memory: which model the terminal opened on last ----------------------
+    def _memory_path(self) -> Path | None:
+        if not self.data_dir:
+            return None
+        try:
+            return Path(self.data_dir) / "tui.json"
+        except (TypeError, ValueError, OSError):
+            return None
+
+    def _read_memory(self) -> str:
+        """The model the terminal last opened on, by its registered name; "" when there is no memory.
+        A memory that cannot be read is no memory, never an error: the opening falls back to its own."""
+        path = self._memory_path()
+        if path is None:
+            return ""
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        name = data.get("model") if isinstance(data, dict) else None
+        return str(name) if isinstance(name, str) else ""
+
+    def _write_memory(self, name: str) -> None:
+        """Best effort: the memory is a convenience, and a data dir that will not take a file must not
+        end the terminal."""
+        path = self._memory_path()
+        if path is None or not name:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"model": name}) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
     # --- the form -------------------------------------------------------------------
     def _apply_config(self, cfg) -> None:
         self.base = cfg
         for f in self.fields:
             self.values[f["key"]] = forms.read_value(cfg, f)
         self._schedule_info()
+
+    def _capture_defaults(self, cfg) -> None:
+        """The context and the parallel requests the config this form opened on carries: what the main
+        page's notes call the model's own default -- the registered settings, or the running server's."""
+        self.reg_defaults = {}
+        for key in ("max-context", "max-running"):
+            f = self._field_of(key)
+            if not f:
+                continue
+            value = forms.read_value(cfg, f).strip()
+            if value:
+                self.reg_defaults[key] = value
 
     def _schedule_info(self) -> None:
         """The model file's own words follow the typed path, once it rests."""
@@ -515,27 +654,193 @@ class Tui:
             return f"ready (pid {st['pid']})" if st.get("pid") else "ready"
         return STATE_TEXT.get(state, state)
 
-    def summary_groups(self) -> list:
-        """What the launch strip says, as groups of (text, style) pieces -- the model, the cards, the
-        context and the endpoint -- each with its label dim and its value the page's ink, as the page's
-        own strip does. Kept as groups so a narrow screen can drop the ones Basalt would rather do
-        without, and never cut one of them in half."""
-        v = self.values
-        model = v.get("model", "").strip()
-        host = forms.url_host(v.get("host", "").strip() or "127.0.0.1")
-        port = v.get("port", "").strip() or "8080"
-        ctx = v.get("max-context", "").strip()
-        return [[("model ", "strip-dim"), (forms.basename(model) if model else "none", "strip")],
-                [("gpu ", "strip-dim"), (v.get("gpu", "").strip() or "default", "strip")],
-                [("context ", "strip-dim"), (f"{ctx or 'default 8192'} tokens", "strip")],
-                [("endpoint ", "strip-dim"), (f"http://{host}:{port}/", "strip")]]
-
-    def summary(self) -> str:
-        """The launch strip's summary, as one line of words."""
-        return " · ".join("".join(text for text, _ in group) for group in self.summary_groups())
-
     def _field_of(self, key: str) -> dict | None:
         return next((f for f in self.fields if f["key"] == key), None)
+
+    # --- the model row: pick, flip, point, register, forget --------------------------------
+    def _registered_names(self) -> list:
+        """The registered models the screen can name, in the registry's own order. A model whose settings
+        the panel could not shape stays listed -- picking it says so in words -- because a model the
+        registry carries is one the screen must not hide."""
+        return [str(m["name"]) for m in self.models
+                if isinstance(m, dict) and str(m.get("name") or "")]
+
+    def _model_by_name(self, name: str) -> dict | None:
+        return next((m for m in self.models
+                     if isinstance(m, dict) and str(m.get("name") or "") == name), None)
+
+    def _pick_model(self) -> None:
+        items = [(name, name) for name in self._registered_names()]
+        items.append((NEW_MODEL, None))
+        self._picker("registered models", items, self._load_model_choice)
+
+    def _load_model_choice(self, i: int) -> None:
+        items = self.overlay_items()
+        if not 0 <= i < len(items):
+            self.overlay = None
+            return
+        payload = items[i][1]
+        self.overlay = None
+        if payload is None:
+            return self._point_at_model()
+        self._load_model_config(str(payload))
+
+    def _load_model_config(self, name: str, announce: bool = True, remember: bool = True) -> None:
+        """The registered model's stored config, exactly as it was registered: the settings its run
+        script uses. The form takes them whole, so a start is the run script's run."""
+        m = self._model_by_name(name)
+        cfg = m.get("config") if isinstance(m, dict) else None
+        if not isinstance(cfg, dict):
+            return self._say("err", f"the registered model {name} has no settings to load")
+        self._apply_config(json.loads(json.dumps(cfg)))
+        self.model_sel = name
+        self._capture_defaults(cfg)
+        self._schedule_info()
+        if remember:
+            self._write_memory(name)
+        if announce:
+            self._say("ok", f"{name}: its registered settings are loaded")
+
+    def _cycle_model(self, delta: int) -> None:
+        """Flip through the registered models, wrapping: the quick way between the packs this PC runs."""
+        names = self._registered_names()
+        if not names:
+            return self._say("err", "none registered yet: Enter on the Model row points at a model file")
+        cur = self.model_sel if self.model_sel in names else ""
+        i = names.index(cur) if cur else (-1 if delta > 0 else 0)
+        self._load_model_config(names[(i + delta) % len(names)])
+
+    def _point_at_model(self) -> None:
+        self._prompt("model file (.basalt) to point at", self.values.get("model", "").strip(),
+                     self._pointed_at)
+
+    def _pointed_at(self, path: str) -> None:
+        path = path.strip()
+        if not path:
+            return self._say("err", "name the model file to point at")
+        self.values["model"] = path
+        self.model_sel = ""
+        self.reg_defaults = {}
+        self._edit()
+        self._schedule_info()
+        self._say("ok", f"{forms.basename(path)}: not registered -- M picks it again, and the Settings "
+                        "page's R stores it under a name")
+
+    def _register(self) -> None:
+        self._prompt("register the current settings as", "",
+                     lambda t: self._spawn(lambda: self._register_work(t)))
+
+    def _register_work(self, name: str) -> None:
+        name = name.strip()
+        cfg, errors = self._build()
+        if not name:
+            self._post(lambda: self._say("err", "a registered model needs a name"))
+            return
+        if errors:
+            self._post(lambda: self._say("err", "; ".join(errors)))
+            return
+        try:
+            self.api.register_model(name, cfg)
+        except ApiError as e:
+            message = "; ".join(e.errors)
+            self._post(lambda: self._say("err", message))
+            return
+
+        def done():
+            self.model_sel = name
+            self._capture_defaults(cfg)
+            self._write_memory(name)
+            self._spawn(self._load_models_work)
+            self._say("ok", f"registered {name}")
+        self._post(done)
+
+    def _load_models_work(self) -> None:
+        try:
+            models = self.api.models().get("models") or []
+        except ApiError:
+            return
+        self._post(lambda: setattr(self, "models", models))
+
+    def _forget_model(self) -> None:
+        if not self.model_sel:
+            return self._say("err", "no registered model is selected")
+        name = self.model_sel
+        self._confirm(f"Forget {name}? The registered settings go with it. (y/n)",
+                      lambda: self._spawn(lambda: self._forget_model_work(name)))
+
+    def _forget_model_work(self, name: str) -> None:
+        try:
+            self.api.forget_model(name)
+        except ApiError as e:
+            message = str(e)
+            self._post(lambda: self._say("err", message))
+            return
+
+        def done():
+            self._spawn(self._load_models_work)
+            if self.model_sel == name:
+                self.model_sel = ""
+                self.reg_defaults = {}
+            self._say("ok", f"forgot {name}")
+        self._post(done)
+
+    # --- the context and the parallel requests ---------------------------------------------
+    def _step_context(self, delta: int) -> None:
+        """Step the context through the ladder of sizes the docs and the run scripts name: Right takes
+        the next one above, Left the next one below, and a value off the ladder steps to the boundary
+        it stands at."""
+        cur = _int_or_none(self.values.get("max-context", ""))
+        if delta > 0:
+            nxt = next((v for v in CONTEXT_LADDER if cur is None or v > cur), None)
+        else:
+            below = [v for v in CONTEXT_LADDER if cur is not None and v < cur]
+            nxt = below[-1] if below else None
+        if nxt is None:
+            return
+        self.values["max-context"] = str(nxt)
+        self._edit()
+
+    def _prompt_context(self) -> None:
+        self._prompt("context in tokens (empty: the model's own)",
+                     self.values.get("max-context", "").strip(), self._set_context)
+
+    def _set_context(self, text: str) -> None:
+        text = text.strip()
+        if text:
+            n = _int_or_none(text)
+            if n is None or n < 1:
+                return self._say("err", "the context is a whole number of tokens, 1 or more")
+        self.values["max-context"] = text
+        self._edit()
+
+    def _step_parallel(self, delta: int) -> None:
+        """Step the parallel requests by one, within Basalt's own 1..64. An empty field stands for the
+        model's most; stepping it materialises the conservative 1, which is what every run script on
+        this PC starts with."""
+        cur = _int_or_none(self.values.get("max-running", "")) or 1
+        if delta > 0:
+            if cur >= PARALLEL_MAX:
+                return
+            nxt = cur + 1
+        else:
+            if cur <= 1:
+                return
+            nxt = cur - 1
+        self.values["max-running"] = str(nxt)
+        self._edit()
+
+    def _prompt_parallel(self) -> None:
+        self._prompt(f"parallel requests, 1..{PARALLEL_MAX} (empty: the model's most)",
+                     self.values.get("max-running", "").strip(), self._set_parallel)
+
+    def _set_parallel(self, text: str) -> None:
+        text = text.strip()
+        if text:
+            n = _int_or_none(text)
+            if n is None or not 1 <= n <= PARALLEL_MAX:
+                return self._say("err", f"the parallel requests are a whole number 1..{PARALLEL_MAX}")
+        self.values["max-running"] = text
+        self._edit()
 
     # --- prompts and confirmations ----------------------------------------------------
     def _prompt(self, title: str, initial: str, on_done) -> None:
@@ -548,18 +853,24 @@ class Tui:
         self.overlay = {"kind": "picker", "title": title, "items": list(items), "cursor": 0,
                         "on_pick": on_pick, "allow_delete": allow_delete}
 
+    def overlay_items(self) -> list:
+        ov = self.overlay or {}
+        return ov.get("items", [])
+
     # --- profiles ---------------------------------------------------------------------
     def _pick_profile(self) -> None:
         # an answer the panel did not shape as a named profile is left out of the list rather than
         # ending the terminal: a picker offers what it can name
-        items = [""] + [str(p["name"]) for p in self.profiles
-                        if isinstance(p, dict) and str(p.get("name") or "")]
-        self._picker("profiles", items, self._load_profile_choice,
-                     allow_delete=True)
+        items = [(PROFILE_NEW, "")]
+        items += [(str(p["name"]), str(p["name"])) for p in self.profiles
+                  if isinstance(p, dict) and str(p.get("name") or "")]
+        self._picker("profiles", items, self._load_profile_choice, allow_delete=True)
 
     def _load_profile_choice(self, i: int) -> None:
-        name = self.overlay_items()[i] if i < len(self.overlay["items"]) else ""
+        items = self.overlay_items()
+        payload = items[i][1] if 0 <= i < len(items) else ""
         self.overlay = None
+        name = str(payload or "")
         if not name:
             self.profile_sel = ""
             self.name_entry = ""
@@ -568,10 +879,6 @@ class Tui:
             self._say("ok", "new settings (not saved)")
             return
         self._spawn(lambda: self._load_profile_work(name))
-
-    def overlay_items(self) -> list:
-        ov = self.overlay or {}
-        return ov.get("items", [])
 
     def _load_profile_work(self, name: str) -> None:
         try:
@@ -590,6 +897,7 @@ class Tui:
         self.name_entry = name
         self._apply_config(cfg)
         self.saved_json = self._canonical(cfg)
+        self._edit()
         self._say("ok", f"profile {name} loaded")
 
     def _save(self) -> None:
@@ -647,83 +955,6 @@ class Tui:
         self._say("ok", f"profile {name} deleted")
         self.refresh_profiles()
 
-    # --- registered models --------------------------------------------------------------
-    def _pick_model(self) -> None:
-        if not self.models:
-            return self._say("err", "none registered yet: register the current settings with R")
-        names = [str(m["name"]) for m in self.models if isinstance(m, dict) and str(m.get("name") or "")]
-        if not names:
-            return self._say("err", "none of the registered models could be named: check the controller")
-        self._picker("registered models", names, self._load_model_choice)
-
-    def _load_model_choice(self, i: int) -> None:
-        items = self.overlay_items()
-        self.overlay = None
-        if not 0 <= i < len(items):
-            return
-        name = items[i]
-        m = next((m for m in self.models if str(m.get("name")) == name), None)
-        if not isinstance(m, dict) or not isinstance(m.get("config"), dict):
-            return self._say("err", f"the registered model {name} has no settings to load")
-        self.model_sel = name
-        self._apply_config(json.loads(json.dumps(m["config"])))
-        self._say("ok", f"registered model {name} loaded")
-
-    def _register(self) -> None:
-        self._prompt("register the current settings as", "",
-                     lambda t: self._spawn(lambda: self._register_work(t)))
-
-    def _register_work(self, name: str) -> None:
-        name = name.strip()
-        cfg, errors = self._build()
-        if not name:
-            self._post(lambda: self._say("err", "a registered model needs a name"))
-            return
-        if errors:
-            self._post(lambda: self._say("err", "; ".join(errors)))
-            return
-        try:
-            self.api.register_model(name, cfg)
-        except ApiError as e:
-            message = "; ".join(e.errors)
-            self._post(lambda: self._say("err", message))
-            return
-
-        def done():
-            self.model_sel = name
-            self._spawn(self._load_models_work)
-            self._say("ok", f"registered {name}")
-        self._post(done)
-
-    def _load_models_work(self) -> None:
-        try:
-            models = self.api.models().get("models") or []
-        except ApiError:
-            return
-        self._post(lambda: setattr(self, "models", models))
-
-    def _forget_model(self) -> None:
-        if not self.model_sel:
-            return self._say("err", "no registered model is selected")
-        name = self.model_sel
-        self._confirm(f"Forget {name}? The registered settings go with it. (y/n)",
-                      lambda: self._spawn(lambda: self._forget_model_work(name)))
-
-    def _forget_model_work(self, name: str) -> None:
-        try:
-            self.api.forget_model(name)
-        except ApiError as e:
-            message = str(e)
-            self._post(lambda: self._say("err", message))
-            return
-
-        def done():
-            self._spawn(self._load_models_work)
-            if self.model_sel == name:
-                self.model_sel = ""
-            self._say("ok", f"forgot {name}")
-        self._post(done)
-
     # --- import and export ---------------------------------------------------------------
     def _import(self) -> None:
         self._prompt("config file to import", "",
@@ -753,6 +984,7 @@ class Tui:
         stem = forms.basename(path).removesuffix(".json")
         self.profile_sel = ""
         self.name_entry = "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in stem)[:64]
+        self._edit()
         self._say("ok", "; ".join(r.get("notes") or ["the config loaded"]))
 
     def _export(self) -> None:
@@ -790,9 +1022,10 @@ class Tui:
         if errors:
             return self._say("err", "; ".join(errors))
         if not self.values.get("model", "").strip():
-            return self._say("err", "name the model file first")
+            return self._say("err", "no model file: Enter on the Model row picks a registered one or "
+                                    "points at a file")
         self.busy = True
-        name = self.profile_sel or self.name_entry
+        name = self.model_sel or self.profile_sel or self.values.get("alias", "").strip()
         self._spawn(lambda: self._start_work(cfg, name))
 
     def _start_work(self, cfg, name: str) -> None:
@@ -891,40 +1124,26 @@ class Tui:
     # --- the rows of each page -------------------------------------------------------------
     def page_rows(self, page: str | None = None) -> list:
         """The focusable rows of a page, as (kind, payload): what Up/Down moves over and Enter acts on.
-        The overview's rows jump to their section like the page's edit buttons; the settings pages list the
-        fields of their groups, with the group titles between them."""
+        The main page's rows are its five; the settings page lists every field but the main page's three,
+        with the group titles between them and the imported file's kept keys last."""
         page = page or self.page
-        if page == "overview":
-            # the row's label and value are what the frame lays out; the jump's page is where Enter goes
-            v = self.values
-            return [
-                ("profile", "Profile", self.profile_sel or "New settings (not saved)"),
-                ("models", "Registered model", self.model_sel or "— none registered —"),
-                ("jump", "model", "GPU", v.get("gpu", "").strip() or "default"),
-                ("jump", "model", "Context",
-                 f"{v.get('max-context', '').strip() or 'default 8192'} tokens"),
-                ("jump", "model", "Concurrency", v.get("max-running", "").strip() or "the model\u2019s most"),
-                ("jump", "model", "KV format", v.get("kv", "").strip() or "the model\u2019s"),
-                ("jump", "server", "Endpoint",
-                 f"http://{forms.url_host(v.get('host', '').strip() or '127.0.0.1')}:"
-                 f"{v.get('port', '').strip() or '8080'}/"),
-            ]
+        if page == "main":
+            return [("row", name) for name in MAIN_ROWS]
         if page == "logs":
             return []
         rows: list = []
-        for group in PAGE_GROUPS[page]:
-            rows.append(("header", GROUP_TITLES[group]))
+        for group, title in SETTINGS_GROUPS.items():
+            rows.append(("header", title))
             for f in self.fields:
-                if f["group"] == group:
+                if f["group"] == group and f["key"] not in MAIN_FIELDS:
                     rows.append(("field", f))
-        if page == "advanced":
-            rows.append(("header", "Kept from the imported file"))
-            rows.append(("kept", None))
+        rows.append(("header", "Kept from the imported file"))
+        rows.append(("kept", None))
         return rows
 
     def _focus_rows(self) -> list:
         """The focusable rows of the current page (headers and the kept block are not focus stops)."""
-        return [r for r in self.page_rows() if r[0] in ("profile", "models", "jump", "field")]
+        return [r for r in self.page_rows() if r[0] in ("row", "field")]
 
     def _move_focus(self, delta: int) -> None:
         rows = self._focus_rows()
@@ -972,38 +1191,22 @@ class Tui:
             return self._quit()
         if sym == "tab":
             return self._show_page(PAGES[(PAGES.index(self.page) + 1) % len(PAGES)])
-        if sym in "123456":
+        if sym == "shift-tab":
+            return self._show_page(PAGES[(PAGES.index(self.page) - 1) % len(PAGES)])
+        if sym in "123":
             return self._show_page(PAGES[int(sym) - 1])
-        if sym == "g":
+        # the server's two actions answer from any page: they are what the screen is for
+        if sym == "s":
             return self._start()
-        if sym == "X":
+        if sym == "x":
             return self._stop_server()
-        if sym == "m":
-            return self._move_port()
         if sym == "w":
             return self._show_endpoint()
-        # the form's own actions, from any page: they act on the form, not on the page it shows
-        if sym == "p":
-            return self._pick_profile()
-        if sym == "s":
-            return self._save()
-        if sym == "d":
-            return self._delete_profile()
-        if sym == "i":
-            return self._import()
-        if sym == "o":
-            return self._export()
-        if sym == "M":
-            return self._pick_model()
-        if sym == "R":
-            return self._register()
-        if sym == "F":
-            return self._forget_model()
-        if self.page == "overview":
-            return self._overview_key(sym)
-        if self.page == "logs":
-            return self._logs_key(sym)
-        return self._settings_key(sym)
+        if self.page == "main":
+            return self._main_key(sym)
+        if self.page == "settings":
+            return self._settings_key(sym)
+        return self._logs_key(sym)
 
     def _quit(self) -> None:
         """Quitting leaves the panel and its server on, like closing the window: a running server is asked
@@ -1018,22 +1221,40 @@ class Tui:
         self.overlay = None
         self.quit_requested = True
 
-    def _overview_key(self, sym: str) -> None:
+    def _main_key(self, sym: str) -> None:
+        """The main page: Up/Down move between the rows, Enter acts on the focused one, and Left/Right
+        change what the row holds -- the model flips through the registry, the context and the parallel
+        requests step, and the server's two buttons only act."""
         if sym in ("up", "down"):
             return self._move_focus(-1 if sym == "up" else 1)
+        rows = self._focus_rows()
+        if not rows:
+            return
+        row = rows[min(self.focus[self.page], len(rows) - 1)][1]
         if sym == "enter":
-            rows = self._focus_rows()
-            if not rows:
-                return
-            row = rows[min(self.focus[self.page], len(rows) - 1)]
-            if row[0] == "profile":
-                self._pick_profile()
-            elif row[0] == "models":
-                self._pick_model()
-            elif row[0] == "jump":
-                self._show_page(row[1])
+            if row == "model":
+                return self._pick_model()
+            if row == "context":
+                return self._prompt_context()
+            if row == "parallel":
+                return self._prompt_parallel()
+            if row == "start":
+                return self._start()
+            return self._stop_server()
+        if sym in ("left", "right"):
+            delta = 1 if sym == "right" else -1
+            if row == "model":
+                return self._cycle_model(delta)
+            if row == "context":
+                return self._step_context(delta)
+            if row == "parallel":
+                return self._step_parallel(delta)
 
     def _settings_key(self, sym: str) -> None:
+        if sym in ("p", "S", "d", "M", "R", "F", "i", "o", "m"):
+            return {"p": self._pick_profile, "S": self._save, "d": self._delete_profile,
+                    "M": self._pick_model, "R": self._register, "F": self._forget_model,
+                    "i": self._import, "o": self._export, "m": self._move_port}[sym]()
         if sym in ("up", "down"):
             return self._move_focus(-1 if sym == "up" else 1)
         if sym not in ("enter", "left", "right"):
@@ -1044,7 +1265,8 @@ class Tui:
         if sym == "enter":
             if f["type"] in ("select", "tri"):
                 values, _ = self._option_values(f)
-                self._picker(f["label"], values, lambda i: self._set_field(f, values[i]))
+                self._picker(f["label"], [(v, v) for v in values],
+                             lambda i: self._set_field(f, values[i]))
             else:
                 self._prompt(f["label"], self.values.get(f["key"], ""),
                              lambda text, f=f: self._set_field(f, text))
@@ -1060,8 +1282,8 @@ class Tui:
     def _option_values(self, f: dict) -> tuple[list, list]:
         """(the values, the labels) of a select/tri field, an imported value outside its list appended at the
         end, as the window does: the form never loses a value it was given. A field that offers no choices
-        at all -- the model's path, a port, a temperature -- has nothing to cycle and answers with none,
-        rather than raising on a key that is perfectly ordinary to press."""
+        at all -- a port, a temperature -- has nothing to cycle and answers with none, rather than raising
+        on a key that is perfectly ordinary to press."""
         options = f.get("options") or ()
         values, extra = forms.combo_extras(options, self.values.get(f["key"], ""))
         labels = {v: t for v, t in options}
@@ -1069,6 +1291,7 @@ class Tui:
 
     def _set_field(self, f: dict, value: str) -> None:
         self.values[f["key"]] = str(value)
+        self._edit()
         if f["key"] == "model":
             self._schedule_info()
 
@@ -1137,28 +1360,23 @@ class Tui:
             elif sym == "enter" and items:
                 ov["on_pick"](ov["cursor"])
             elif sym == "d" and ov.get("allow_delete") and items:
-                name = items[ov["cursor"]]
+                name = str(items[ov["cursor"]][1] or "") if 0 <= ov["cursor"] < len(items) else ""
                 if name:
                     self._confirm(f"Delete the profile {name}? (y/n)",
-                                  lambda: self._delete_from_picker(name))
+                                  lambda: self._spawn(lambda: self._delete_profile_work(name)))
             return
-
-    def _delete_from_picker(self, name: str) -> None:
-        self._spawn(lambda: self._delete_profile_work(name))
 
     # --- the frame: what the terminal shows, as lines of (text, style) segments -------------
     #
     # Basalt's page in a terminal: the header's brand and its state pill, the page navigation under it,
-    # the page's own heading, the content in cards under hairline rules, and the launch strip at the
-    # bottom with what it will start, its note, its two buttons, and the keys the screen answers to.
-    # Every colour is a token of serve/web/app.css and every mark a glyph the usual monospace fonts
-    # carry; the layout spends the screen the way the page does -- the important thing first, related
-    # things together, and no box inside another box.
+    # the page's own content, and the line of keys at the bottom. Every colour is a token of
+    # serve/web/app.css and every mark a glyph the usual monospace fonts carry; the layout spends the
+    # screen the way the page does -- the important thing first, related things together, and no box
+    # inside another box.
 
     GUT = 2                              # the screen's gutter, as --gut is the page's
-    OVERVIEW_COLS = 112                  # from this width the overview's cards stand two across
-    FIELD_COLS = 116                     # and the settings' fields two across
-    LABEL_MIN, LABEL_MAX = 14, 30        # the label column's bounds on a settings page
+    FIELD_COLS = 116                     # from this width the settings' fields stand two across
+    LABEL_MIN, LABEL_MAX = 14, 28        # the label column's bounds on the settings page
     FILL_ROOM = 2                        # a selected row's fill reaches a little past its value
     PAGE_MIN = 3                         # the rows a page keeps whatever the banners ask of it
     BAR_CELLS = 10                       # the state pill's loading bar, as the page's .pbar
@@ -1171,9 +1389,9 @@ class Tui:
             return [[("the terminal is too small: the panel needs at least 40x12", "err")]]
         head = self._header_lines(w)
         bottom = self._bottom_lines(w)
-        # the banners take the rows the page and the strip leave them, and the page keeps PAGE_MIN of them:
+        # the banners take the rows the page and the keys leave them, and the page keeps PAGE_MIN of them:
         # a message longer than the screen can spare says how much of it is out of sight, and Esc gives the
-        # page its rows back rather than costing the strip its place
+        # page its rows back rather than costing the keys their place
         banners = self._banner_lines(w, max(1, h - len(head) - len(bottom) - self.PAGE_MIN))
         self._content_h = max(1, h - len(head) - len(banners) - len(bottom))
         # one layout: the page scrolls under its own focus while it is laid out, so there is no second
@@ -1181,8 +1399,7 @@ class Tui:
         content = self._content_lines(w, self._content_h)
         # the content is cut to the room it was given and padded to it, so the footer never moves: a page
         # longer than the screen has its rows out of sight with a marker saying so, and a short one leaves
-        # its air above the strip, where the page's own cards leave theirs. Esc clears a banner and gives
-        # the page its rows back.
+        # its air above the keys. Esc clears a banner and gives the page its rows back.
         content = content[:self._content_h]
         content += [[]] * (self._content_h - len(content))
         lines = head + banners + content + bottom
@@ -1253,7 +1470,7 @@ class Tui:
         if not keep:
             # nothing of the right-hand side fits, so what is left is `left` alone -- and a model file's
             # path longer than the screen makes `left` longer than the screen too, which the row still
-            # must not be: the strip ends where the screen ends, as the page's strip does
+            # must not be: the row ends where the screen ends
             return self._clip(w - 1, left) if self._wide(left) > w - 1 else (left or [("", "text")])
         segs = list(left) + [(" " * max(1, room - sum(self._wide(groups[i]) for i in keep)
                                           - gap * (len(keep) - 1)), "text")]
@@ -1308,7 +1525,7 @@ class Tui:
     def _nav_lines(self, w: int) -> list:
         """The page navigation: the current page wears the ember inset Basalt draws beside it and its
         colour, and the rule after the last item is the tab bar's own border, run to the screen's edge. A
-        screen too narrow for all six keeps them on a further row rather than dropping the last pages."""
+        screen too narrow for all of them keeps them on a further row rather than dropping a page."""
         gap = "  " if w >= 90 else " "
         items: list = []
         for i, page in enumerate(PAGES, 1):
@@ -1393,51 +1610,16 @@ class Tui:
             out.append(self._row(w, segs, fill=self.GUT + _cells(mark) + room + _cells(hint) + 3))
         return out
 
-    # --- the bottom: Basalt's launch strip, and the keys ----------------------------------
+    # --- the bottom: the open edit, and the keys -------------------------------------------
     def _bottom_lines(self, w: int) -> list:
-        """What sits under the content: the open edit when there is one, then the footer -- its hairline,
-        the launch strip with what it will start, its note and its two buttons, and the line of keys."""
+        """What sits under the content: the open edit when there is one, then the footer -- its hairline
+        and the line of keys the screen answers to."""
         bottom: list = []
         if self.input_mode is not None:
             bottom += self._input_lines(w)
         bottom.append([(MARKS["rule"] * max(0, w), "rule")])
-        bottom += self._strip_lines(w)
         bottom.append(self._hint_line(w))
         return bottom
-
-    def _strip_lines(self, w: int) -> list:
-        """Basalt's launch strip: the model, the cards, the context and the endpoint it will start with,
-        its note, and Start and Stop -- the one that can act wears its own colour, the other rests. The
-        note sits between the summary and the buttons, as the page puts it; when the two cannot both have
-        the room, the note takes a row of its own rather than the summary giving up a group it could have
-        carried -- what Basalt will start with is the line of the screen that matters most."""
-        running = self.state.get("state", "stopped") in RUNNING_STATES
-        buttons = [(" Start ", "ember" if not running else "button-off"), (" ", "strip"),
-                   (" Stop ", "danger" if running else "button-off")]
-        note = self.notes()
-        sep = f" {MARKS['sep']} "
-        groups = self.summary_groups()
-        spare = w - 1 - self.GUT - self._wide(buttons)
-
-        def carries_all(budget: int) -> bool:
-            """Whether every group of the summary fits in `budget` cells, separators included."""
-            room = budget
-            for i, group in enumerate(groups):
-                want = self._wide(group) + (len(sep) if i else 0)
-                if room < want:
-                    return False
-                room -= want
-            return True
-
-        # the note beside the summary only when the summary can still carry all of it beside it
-        beside = bool(note) and carries_all(spare - len(note) - 3)
-        budget = (spare - len(note) - 3) if beside else spare
-        left = ([ (" " * self.GUT, "text")]
-                + self._fit_groups(max(20, budget), groups, [5, 4, 3, 2], sep))
-        if note and beside:
-            return [self._groups(w, left + [("  ", "text"), (note, "strip-note")], [buttons], gap=2)]
-        rows = [self._groups(w, left, [buttons], gap=2)]
-        return rows + (self._wrapped(w, note, "strip-note", 1) if note else [])
 
     def _fit_groups(self, budget: int, groups: list, priority: list, sep: str) -> list:
         """The groups that fit in `budget` cells, in the order they were given: the higher-priority ones
@@ -1505,8 +1687,8 @@ class Tui:
 
     # --- the content of each page ----------------------------------------------------------
     def _content_lines(self, w: int, h: int) -> list:
-        if self.page == "overview":
-            return self._overview_content(w, h)
+        if self.page == "main":
+            return self._main_content(w, h)
         if self.page == "logs":
             return self._logs_content(w, h)
         return self._settings_content(w, h)
@@ -1514,10 +1696,6 @@ class Tui:
     def _page_head(self, w: int, title: str, sub: str) -> list:
         """A page's heading and its own words beside it, as the page's .page-head does."""
         return self._row(w, [(" " * self.GUT, "text"), (title, "title"), ("   ", "text"), (sub, "dim")])
-
-    def _card_sub(self, text: str) -> list:
-        """A card's own words under its heading, folded to the column it stands in."""
-        return self._wrapped(self._col_w, text, "dim", 1)
 
     def _section(self, w: int, title: str, note: str = "", micro: bool = False) -> list:
         """A card's heading, in the two the page uses: the card's own -- sentence case, the page's ink --
@@ -1530,144 +1708,123 @@ class Tui:
     def _blank(self) -> list:
         return []
 
-    def _overview_content(self, w: int, h: int) -> list:
-        """The overview: the page's four cards -- what it edits, the pack, what Basalt will be started
-        with, and the server's state with its last words. Two across from OVERVIEW_COLS, as the page's
-        own grid puts them; one below that, so a narrow screen keeps one thing under another."""
-        rows = self._focus_rows()
+    # --- the main page: the three decisions and the server ---------------------------------
+    def _main_content(self, w: int, h: int) -> list:
+        """The main page: the model, the context and the parallel requests -- each one a labelled row whose
+        value carries what Left/Right and Enter act on -- and under them the server's Start and Stop, then
+        the note and the state. The focus bar stands beside the focused row's label."""
+        built: list = []
+        self._line_of, self._line_of_page = {}, self.page
+        v = self.values
         info = self.model_info or {}
-        sep = MARKS["sep"]
-        cols = 2 if w >= self.OVERVIEW_COLS else 1
-        self._col_w = max(24, (w - self.GUT - 4 * (cols - 1)) // cols)
+        running = self.state.get("state", "stopped") in RUNNING_STATES
+        sep = f" {MARKS['sep']} "
 
-        def cell(i):
-            """(the label, the value) of a row, whichever kind of row it is."""
-            row = rows[i] if i < len(rows) else ("", "", "", "")
-            return (row[1], row[2]) if row[0] in ("profile", "models") else (row[2], row[3])
+        def label_row(stop: int, label: str, keys: str) -> list:
+            self._line_of[stop] = len(built)
+            focused = self._focused(stop)
+            left = [(" " * self.GUT, "text"),
+                    (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
+                    (label, "accent" if focused else "head")]
+            return self._row(w, left, [(keys, "dim")] if keys else None)
 
-        def named(i, value):
-            """One of the page's label-value rows: the label dim, the value the page's ink, and the
-            selection behind the row when the focus stands on it."""
-            label = cell(i)[0]
-            focused = self._focused(i)
-            segs = [(" " * self.GUT, "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
-                    (f"{label}:", "sel::dim" if focused else "dim"), ("  ", "text"),
-                    (value, "sel::text" if focused else "text")]
-            return self._row(self._col_w, segs,
-                             fill=self.GUT + 2 + _cells(label) + 2 + _cells(value) + 1 if focused else 0)
+        def value_row(segs: list) -> list:
+            return self._row(w, [(" " * (self.GUT + 3), "text")] + segs)
 
-        def keys(*words):
-            """The card's own actions, where the page puts its buttons: the keys that act on it."""
-            return self._row(self._col_w, self._indented(f" {(' ' + sep + ' ').join(words)}", "dim", 1))
-
-        # what this page edits
-        profile = [self._section(self._col_w, "Profile")] + self._card_sub(
-            "Which config this page edits, and where it is kept.") + [
-                   named(0, cell(0)[1]),
-                   self._row(self._col_w, [(" " * self.GUT, "text"), (" ", "text"), ("Name:", "dim"),
-                                           ("  ", "text"), (self.name_entry or MARKS["dash"], "text")]),
-                   keys("p pick", "s save", "d delete", "i import", "o export")]
-
-        # the pack, in the page's own words
-        model = self.values.get("model", "").strip()
-        pack = [self._section(self._col_w, "Model"), named(1, cell(1)[1]),
-                self._row(self._col_w, self._indented(
-                    info.get("name") or (forms.basename(model) if model else "no model yet"), "title", 1))]
+        # --- the model: the registered name, the path under it, and what the pack carries
+        built.append(label_row(0, "MODEL", f"{MARKS['left']}/{MARKS['right']} flip{sep}Enter lists"))
+        model = v.get("model", "").strip()
+        name = self.model_sel or (forms.basename(model) if model else "")
+        if name:
+            built.append(value_row([(name, "title")]))
+        else:
+            built.append(value_row([("no model file yet", "dim")]))
         if model:
-            pack.append(self._row(self._col_w, self._indented(model, "dim", 1)))
-        chips: list = []
+            built.append(value_row([(f"{MARKS['dash']} ", "dim"),
+                                    (_cut(model, max(10, w - self.GUT - 7)), "dim")]))
         if info.get("error"):
-            chips.append((str(info["error"]), "err"))
-        elif info.get("exists"):
+            built.append(value_row([(str(info["error"]), "err")]))
+        else:
+            chips: list = []
             if info.get("arch"):
-                chips.append((str(info["arch"]), "surf"))
+                chips.append(str(info["arch"]))
             size = info.get("size")
             if isinstance(size, (int, float)) and size > 0:
-                chips.append((f"{size / 1024 ** 3:.1f} GiB", "surf"))
-            if (info.get("vision") or {}).get("projector"):
-                chips.append(("vision projector", "ok"))
-        if chips:
-            segs = [(" " * (self.GUT + 1), "text")]
-            for i, (text, style) in enumerate(chips):
-                if i:
-                    segs.append((f" {sep} ", "dim"))
-                segs.append((f" {text} ", style))
-            pack.append(self._row(self._col_w, segs))
-        pack.append(keys("M pick", "R register", "F forget"))
+                chips.append(f"{size / 1024 ** 3:.1f} GiB")
+            kv = v.get("kv", "").strip()
+            if kv:
+                chips.append(f"{kv} KV")
+            vis = v.get("vision", "").strip()
+            if vis and vis.lower() != "off":
+                chips.append(f"vision {vis}")
+            elif (info.get("vision") or {}).get("projector"):
+                chips.append("vision projector")
+            if chips:
+                built.append(value_row([(sep.join(chips), "dim")]))
+        built.append(self._blank())
 
-        # what Basalt will be started with; each row jumps to its section like the page's edit buttons
-        width = max([_cells(cell(i)[0]) for i in range(2, len(rows))] or [8])
-        config = [self._section(self._col_w, "This configuration")] + self._card_sub(
-            "What Basalt will be started with. Each row jumps to its section.")
-        for i in range(2, len(rows)):
-            label, value = cell(i)
-            focused = self._focused(i)
-            segs = [(MARKS["bar"] if focused else " ", "focus" if focused else "text"),
-                    (f"{label}:", "sel::dim" if focused else "dim"),
-                    (" " * (width - _cells(label) + 3), "text"),
-                    (value, "sel::text" if focused else "text")]
-            config.append(self._row(self._col_w, segs,
-                                    fill=self.GUT + 1 + width + 3 + _cells(value) + 1 if focused else 0))
+        # --- the context: what it is, and the model's own default beside it when it differs
+        built.append(label_row(1, "CONTEXT", f"{MARKS['left']}/{MARKS['right']} steps{sep}Enter types"))
+        ctx = v.get("max-context", "").strip()
+        if ctx:
+            segs = [(f"{_num(ctx)} tokens", "text")]
+            reg = self.reg_defaults.get("max-context", "")
+            if reg and reg != ctx:
+                segs.append((f"{sep}the model's own: {reg}", "dim"))
+            built.append(value_row(segs))
+        else:
+            built.append(value_row([("the model's own default", "dim")]))
+        built.append(self._blank())
 
-        # the server, and its last words
+        # --- the parallel requests: how many at once, and the model's own default likewise
+        built.append(label_row(2, "PARALLEL REQUESTS",
+                               f"{MARKS['left']}/{MARKS['right']} steps{sep}Enter types"))
+        par = v.get("max-running", "").strip()
+        if par:
+            n = _int_or_none(par)
+            words = "request" if n == 1 else "requests"
+            segs = [(f"{_num(par)} {words} at a time", "text")]
+            regp = self.reg_defaults.get("max-running", "")
+            if regp and regp != par:
+                segs.append((f"{sep}the model's own: {regp}", "dim"))
+            built.append(value_row(segs))
+        else:
+            built.append(value_row([("the model's most", "dim")]))
+        built.append(self._blank())
+
+        # --- the server's two actions: the one that can act wears its own colour
+        self._line_of[3] = len(built)
+        built.append(self._button_row(w, 3, "Start", "s", "ember" if not running else "button-off"))
+        self._line_of[4] = len(built)
+        built.append(self._button_row(w, 4, "Stop", "x", "danger" if running else "button-off"))
+
+        note = self.notes()
+        if note:
+            built.append(value_row([(f"{MARKS['warn']} {note}", "strip-note")]))
         state = self.state.get("state", "stopped")
         mark = STATE_PILL.get(state, ("pill", "ring"))[1]
-        segs = self._indented(f"{MARKS[mark]}  {STATE_TEXT.get(state, state)}", STATE_STYLE.get(state, "dim"), 1)
-        status = [self._section(self._col_w, "Status"), self._row(self._col_w, segs)]
         words = self.state_line()
-        status += self._wrapped(self._col_w, words, "err" if state == "failed" else "dim", 1)
+        if self.state.get("endpoint"):
+            words += f"{sep}{str(self.state['endpoint']).rstrip('/')}v1"
+        built.append(value_row([(f"{MARKS[mark]} {words}", STATE_STYLE.get(state, "dim"))]))
+        return self._window(w, h, built)
 
-        cards = [profile, pack, config, status]
-        # where each focus stop stands inside its card, so the page can scroll to it
-        stops = {0: (0, 1), 1: (1, 1)}
-        for k, i in enumerate(range(2, len(rows))):
-            stops[i] = (2, 2 + k)
-        placed: list = []
-        base: dict = {}
-        for i in range(0, len(cards), cols):
-            row = cards[i:i + cols]
-            if placed:
-                placed.append(self._blank())
-            height = max(len(card) for card in row)
-            for x, card in enumerate(row):
-                base[i + x] = len(placed)
-            for y in range(height):
-                segs = []
-                for x, card in enumerate(row):
-                    if x:
-                        segs.append((" " * 4, "text"))
-                    body = card[y] if y < len(card) else []
-                    segs.extend(body)
-                    room = self._col_w - self._wide(body)
-                    if room > 0:
-                        segs.append((" " * room, "text"))
-                placed.append(segs)
-        self._line_of = {stop: base.get(card, 0) + y for stop, (card, y) in stops.items()}
-        self._line_of_page = self.page
+    def _button_row(self, w: int, stop: int, label: str, key: str, style: str) -> list:
+        """One of the server's two actions as a focusable row: its word in its own colour, and the key
+        that acts on it from any page."""
+        focused = self._focused(stop)
+        left = [(" " * self.GUT, "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
+                (f" {label} ", style)]
+        return self._row(w, left, [(f" {key} ", "dim")])
 
-        # the server's last words, across the whole screen: the room the cards leave, and a log line is
-        # long, so they read better whole than in half a card
-        placed.append(self._blank())
-        room = h - len(placed) - 2
-        shown = max(1, min(len(self.recent), room)) if self.recent else 1
-        placed.append(self._section(w, "Recent activity",
-                                    f"{min(len(self.recent), shown)} of {len(self.recent)}"
-                                    if self.recent else "", micro=True))
-        if not self.recent:
-            placed.append(self._row(w, self._indented("no output yet", "dim", 1)))
-        for entry in self.recent[-shown:][::-1]:
-            stamp = time.strftime("%H:%M:%S", time.localtime(entry.get("t", 0)))
-            level = {"warn": "warn", "err": "err"}.get(entry.get("lvl"), "dim")
-            placed.append(self._row(w, [(" " * (self.GUT + 1), "text"), (stamp, "dim"), ("  ", "text"),
-                                        (str(entry.get("msg", "")), level)]))
-        return self._window(w, h, placed)
-
+    # --- the settings page: every other setting, the registry, the profiles -------------------
     def _settings_content(self, w: int, h: int) -> list:
-        """A settings page: its heading, then the fields of its groups in a grid -- the label in the label
-        column, the value beside it, Basalt's placeholder standing where the value is Basalt's own
-        default. Two fields across from FIELD_COLS, as the page's .ctl-grid puts them, the model file's
-        path on a row of its own; the focused field's hint sits under it, where the page puts it. A page
-        longer than the screen scrolls, and keeps the focused row in sight."""
+        """The settings page: the fields the main page does not carry, in their groups -- the label in the
+        label column, the value beside it, Basalt's placeholder standing where the value is Basalt's own
+        default -- then what an imported file keeps beyond them, then the registry and the profiles with
+        the keys that act on them. Two fields across from FIELD_COLS, as the page's .ctl-grid puts them;
+        the focused field's hint sits under it. A page longer than the screen scrolls, and keeps the
+        focused row in sight."""
         rows = self.page_rows()
         warnings = self.warnings()
         placeholders = self.placeholders()
@@ -1680,7 +1837,7 @@ class Tui:
         built: list = [self._page_head(w, PAGE_TITLES[self.page], PAGE_SUBS[self.page]), self._blank()]
         self._line_of, self._line_of_page = {}, self.page
         # what the page is made of, in its own order: the groups' fields, and what an imported file keeps
-        # beyond them. A page of one group names no group: its fields follow its heading directly.
+        # beyond them
         blocks: list = []
         for kind, payload in rows:
             if kind == "header":
@@ -1691,11 +1848,10 @@ class Tui:
                 if not blocks or "kept" in blocks[-1]:
                     blocks.append({"title": None, "fields": []})
                 blocks[-1]["fields"].append(payload)
-        grouped = len(PAGE_GROUPS[self.page]) > 1
         self._hint_stop = None
         stop = 0
         for block in blocks:
-            if block.get("title") is not None and grouped:
+            if block.get("title") is not None:
                 built.append(self._blank())
                 built.append(self._section(w, block["title"], micro=True))
             if "kept" in block:
@@ -1707,11 +1863,9 @@ class Tui:
             page_fields = block["fields"]
             i = 0
             while i < len(page_fields):
-                # a wide field -- the model file's path -- takes a row of its own; the rest go two across
+                # a wide field takes a row of its own; the rest go two across
                 take = 1 if (cols == 1 or page_fields[i].get("wide")) else min(2, len(page_fields) - i)
                 chosen = [(stop + i + j, page_fields[i + j]) for j in range(take)]
-                # a wide field -- the model file's path -- and a page of one field take the screen's whole
-                # width; two across, each takes its own column and no more
                 span = w - self.GUT if (cols == 1 or page_fields[i].get("wide")) else cell_w
                 segs: list = []
                 for x, (index, field) in enumerate(chosen):
@@ -1732,22 +1886,28 @@ class Tui:
                         self._hint_stop, self._hint_rows = index, len(hint)
                 i += take
             stop += len(page_fields)
-        if self.page == "model" and (self.models or not kept):
-            # the page's own card for the registry: what is registered, and the keys that act on it
-            built.append(self._blank())
-            built.append(self._section(w, "Registered models"))
-            built += self._wrapped(w, "Store the pack you point at below under a name, with the settings "
-                                      "this form now holds.", "dim", 1)
-            for model in self.models:
-                name = str(model.get("name", ""))
-                mark = MARKS["bar"] if name == self.model_sel else " "
+        built.append(self._blank())
+        built.append(self._section(w, "Registered models & profiles"))
+        names = self._registered_names()
+        if names:
+            for name in names:
                 chosen = name == self.model_sel
+                mark = MARKS["bar"] if chosen else " "
                 segs = [(" " * self.GUT, "text"), (mark, "focus" if chosen else "text"), (" ", "text"),
                         (name, "sel::text" if chosen else "text")]
                 built.append(self._row(w, segs, fill=self.GUT + 2 + _cells(name) + self.FILL_ROOM
                                        if chosen else 0))
-            built.append(self._row(w, self._indented(
-                f" {MARKS['sep']} ".join(("M pick", "R register", "F forget")), "dim", 1)))
+        else:
+            built.append(self._row(w, self._indented("none registered: the Settings page's R stores the "
+                                                     "current settings under a name", "dim", 1)))
+        profile_names = [str(p["name"]) for p in self.profiles
+                         if isinstance(p, dict) and str(p.get("name") or "")]
+        built.append(self._row(w, self._indented(
+            ("profiles: " + f" {MARKS['sep']} ".join(profile_names)) if profile_names
+            else "no profiles saved", "dim", 1)))
+        built.append(self._row(w, self._indented(
+            f" {(' ' + MARKS['sep'] + ' ').join(('M pick', 'R register', 'F forget', 'p profile', 'S save',
+                                               'd delete', 'i import', 'o export'))} ", "dim", 1)))
         return self._window(w, h, built)
 
     def _field_row(self, width: int, label_w: int, field: dict, warnings: dict, placeholders: dict,
@@ -1947,18 +2107,10 @@ class Tui:
             box_w = min(w - 4, 62)
             inner = box_w - 2
             body: list = [[("The terminal's keys", "title")], [("", "text")]]
-            for keys, what in (
-                ("Tab / 1-6", "the pages"), ("Up / Down", "move between rows"),
-                ("Enter", "edit a field, pick a row"), ("Left / Right", "cycle a select's options"),
-                ("PgUp / PgDn", "move a page at a time"), ("Esc", "close, cancel, clear"),
-                ("p s d", "profile: pick, save, delete"), ("i o", "import / export a config file"),
-                ("M R F", "registered model: pick, register, forget"), ("g X", "start / stop the server"),
-                ("m", "move the panel's port"), ("w", "the endpoint"), ("f", "the log follows again"),
-                ("q", "quit (the server stays on)"),
-            ):
+            for keys, what in HELP:
                 # the key column is fixed and the words fold under it, so a narrow screen reads every
                 # key's own words instead of running out of its box
-                left = [("  ", "text"), (f"{keys:<12}", "accent")]
+                left = [("  ", "text"), (f"{keys:<12}", "accent"), (" ", "text")]
                 at = self._wide(left)
                 folded = self._words(what, max(8, inner - at))
                 body.append(left + [(folded[0], "dim")] if folded else left)
@@ -1987,10 +2139,10 @@ class Tui:
         shown = items[:room]
         body = [[("  ", "text"), (str(ov["title"]), "head")], [("", "text")]]
         for i, item in enumerate(shown):
-            label = item or "New settings (not saved)"
+            label = str(item[0]) if isinstance(item, tuple) else str(item)
             focused = i == ov["cursor"]
             segs = [(" ", "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
-                    (" ", "text"), (label[:inner - 5], "sel::text" if focused else "text")]
+                    (" ", "text"), (_cut(label, inner - 5), "sel::text" if focused else "text")]
             body.append(self._row(inner, segs, fill=inner - 1))
         if len(items) > len(shown) and budget - fixed - len(shown) >= 1:
             body.append([("  ", "text"), (f"{MARKS['down']} {len(items) - len(shown)} more", "dim")])

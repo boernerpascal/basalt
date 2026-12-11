@@ -775,6 +775,27 @@ class ArrowFallback(unittest.TestCase):
         scr = self.FakeScr([])
         self.assertEqual(dtui._peek_arrow(scr), "esc")
 
+    def test_a_curses_key_code_is_a_key_and_never_the_start_of_a_character(self):
+        """The cursor keys are numbered above every UTF-8 byte -- 258 and up -- so a decoder that reads
+        any value over 0xC0 as the start of a character swallows every arrow a terminal decodes for it.
+        This is how the arrows died on a real terminal while every test pty passed: the pty's bytes went
+        through the raw fallback, and a terminal in application mode sent keys curses named itself."""
+        import curses
+        for key, want in ((curses.KEY_UP, "up"), (curses.KEY_DOWN, "down"),
+                          (curses.KEY_LEFT, "left"), (curses.KEY_RIGHT, "right")):
+            self.assertGreater(key, 0xFF, "the test needs a key code above the byte range")
+            self.assertEqual(dtui._decode(self.FakeScr([]), key), want)
+
+    def test_a_utf8_start_byte_is_assembled_and_an_incomplete_one_goes_back(self):
+        scr = self.FakeScr([0xA9])
+        self.assertEqual(dtui._decode(scr, 0xC3), "é")
+        scr = self.FakeScr([120])
+        self.assertEqual(dtui._decode(scr, 0xC3), None)
+        self.assertEqual(scr.ungets, [120])
+
+    def test_a_lone_esc_goes_through_the_read_ahead(self):
+        self.assertEqual(dtui._decode(self.FakeScr([]), 27), "esc")
+
     def test_what_is_not_an_arrow_goes_back(self):
         scr = self.FakeScr([120])                       # Esc, then a key of its own
         self.assertEqual(dtui._peek_arrow(scr), "esc")

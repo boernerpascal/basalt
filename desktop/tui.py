@@ -2270,6 +2270,21 @@ def _push_back(scr, key: int) -> None:
     (ungetch or curses.ungetch)(key)
 
 
+def _decode(scr, key: int) -> str | None:
+    """One getch() value as the model's key name, or None for a key the screen has no use for.
+
+    Three kinds of value arrive, and the ranges tell them apart: a lone Esc (27) may head an arrow the
+    screen's terminfo did not decode, so it is read a moment ahead; a UTF-8 start byte (0xC0..0xFF) is
+    assembled from the bytes that follow; everything else is a key curses names itself -- and the cursor
+    keys are numbered above every byte (258 and up), so they must never be mistaken for the start of a
+    character, however the terminal sent them."""
+    if key == 27:
+        return _peek_arrow(scr)
+    if 0xC0 <= key <= 0xFF:
+        return _character(scr, key)
+    return _symbol(key)
+
+
 def _peek_arrow(scr) -> str | None:
     """An Esc the screen's terminfo did not decode: the bytes that follow are read a moment ahead, and a
     cursor key in either of its two forms is returned -- by its grammar, so a sequence that carries
@@ -2426,16 +2441,9 @@ def _loop(scr, tui: Tui) -> None:
         key = scr.getch()
         if key == curses.KEY_RESIZE:
             continue
-        if key == 27:
-            sym = _peek_arrow(scr)
-        elif key >= 0xC0:
-            sym = _character(scr, key)          # the start of a character curses could not name
-            if sym is None:
-                continue
-        else:
-            sym = _symbol(key)
-            if sym is None:
-                continue
+        sym = _decode(scr, key)
+        if sym is None:
+            continue
         tui.key(sym)
 
 

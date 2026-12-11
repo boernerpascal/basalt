@@ -686,6 +686,35 @@ class GeneralKeys(unittest.TestCase):
         self.t.key("esc")
         self.assertIsNone(self.t.message)
 
+    def test_the_read_ahead_window_is_generous_enough_for_a_split_sequence(self):
+        # a terminal that writes an escape sequence a byte at a time leaves its bytes a few milliseconds
+        # apart; a window too tight for those reads a lone Esc into an arrow and loses the arrow
+        self.assertGreaterEqual(dtui.READ_AHEAD_MS, 50)
+
+    def test_pgup_and_pgdn_move_the_focus_and_the_log(self):
+        self.t._show_page("main")
+        self.t.key("pgdn")
+        self.assertEqual(self.t.focus["main"], 4, "the focus stops at the last row")
+        self.t.key("pgup")
+        self.assertEqual(self.t.focus["main"], 0)
+        self.t._show_page("logs")
+        self.t.append_log([{"t": time.time(), "src": "e", "lvl": "info", "msg": "x"} for _ in range(40)])
+        self.t.frame(80, 24)
+        self.assertTrue(self.t.follow)
+        self.t.key("pgup")
+        self.assertFalse(self.t.follow, "a page at a time stops the following")
+
+    def test_a_picker_moves_with_pgup_and_pgdn(self):
+        self.t.models = [{"name": f"m{n}", "config": {}} for n in range(20)]
+        self.t._pick_model()
+        self.assertEqual(self.t.overlay["cursor"], 0)
+        self.t.key("pgdn")
+        self.assertEqual(self.t.overlay["cursor"], 10)
+        self.t.key("pgdn")
+        self.assertEqual(self.t.overlay["cursor"], 20, "the picker's list stops at its last row")
+        self.t.key("pgup")
+        self.assertEqual(self.t.overlay["cursor"], 10)
+
     def test_the_log_page_keeps_its_following_state(self):
         self.t._show_page("logs")
         self.t.append_log([{"t": time.time(), "src": "server", "lvl": "info", "msg": "up"}])
@@ -720,7 +749,7 @@ class ArrowFallback(unittest.TestCase):
                           ((91, 72), "home"), ((91, 70), "end")):
             scr = self.FakeScr(list(seq))
             self.assertEqual(dtui._peek_arrow(scr), want, seq)
-            self.assertEqual(scr.timeouts, [20, 200])
+            self.assertEqual(scr.timeouts, [dtui.READ_AHEAD_MS, 200])
 
     def test_a_lone_esc_stands(self):
         scr = self.FakeScr([])
@@ -740,7 +769,7 @@ class ArrowFallback(unittest.TestCase):
                           ([0xF0, 0x9F, 0x9A, 0x80], "\U0001f680")):
             scr = self.FakeScr(seq[1:])                 # the start byte is the caller's, not the screen's
             self.assertEqual(dtui._character(scr, seq[0]), want, seq)
-            self.assertEqual(scr.timeouts, [20, 200])
+            self.assertEqual(scr.timeouts, [dtui.READ_AHEAD_MS, 200])
 
     def test_a_sequence_cut_short_puts_what_followed_back(self):
         scr = self.FakeScr([120])                       # a start byte, then a key of its own

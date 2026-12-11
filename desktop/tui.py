@@ -91,7 +91,7 @@ HELP = [
     ("Enter", "act: pick a model, type a value, start, stop"),
     ("Left / Right", "flip the model, step the context and the requests, cycle a select"),
     ("s / x", "start / stop the server, from any page"),
-    ("PgUp / PgDn", "move a page at a time"),
+    ("PgUp / PgDn", "move a page at a time, or a picker's list"),
     ("Esc", "close, cancel, clear"),
     ("?", "this help"),
     ("q", "quit (the panel and its server stay on)"),
@@ -1202,6 +1202,16 @@ class Tui:
             return self._stop_server()
         if sym == "w":
             return self._show_endpoint()
+        if sym in ("pgup", "pgdn"):
+            # a page at a time when the focus moves -- and inside a picker, its list: the way to a model
+            # on a terminal whose arrows do not arrive
+            delta = -10 if sym == "pgup" else 10
+            if self.page == "logs":
+                self.follow = False
+                self.log_scroll = max(0, self.log_scroll + delta * max(1, self._content_h))
+            else:
+                self._move_focus(delta)
+            return
         if self.page == "main":
             return self._main_key(sym)
         if self.page == "settings":
@@ -1359,6 +1369,10 @@ class Tui:
                 ov["cursor"] = max(0, min(len(items) - 1, ov["cursor"] + 1))
             elif sym == "enter" and items:
                 ov["on_pick"](ov["cursor"])
+            elif sym == "pgdn":
+                ov["cursor"] = min(len(items) - 1, ov["cursor"] + 10)
+            elif sym == "pgup":
+                ov["cursor"] = max(0, ov["cursor"] - 10)
             elif sym == "d" and ov.get("allow_delete") and items:
                 name = str(items[ov["cursor"]][1] or "") if 0 <= ov["cursor"] < len(items) else ""
                 if name:
@@ -2239,6 +2253,13 @@ RAW_ARROWS = {(91, 65): "up", (79, 65): "up",                 # ESC [ A and ESC 
               (91, 72): "home", (79, 72): "home",
               (91, 70): "end", (79, 70): "end"}
 
+# How long a moment ahead means: a terminal that sends its escape sequences whole has them in the
+# buffer together, but a client that writes a sequence a byte at a time -- or a link that splits it --
+# leaves the bytes of one key a few milliseconds apart, and a window too tight for those reads a lone
+# Esc into an arrow and loses the arrow. A hundred milliseconds is generous for a sequence a finger
+# pressed at one instant, and costs a lone Esc nothing the hand can feel.
+READ_AHEAD_MS = 100
+
 
 def _push_back(scr, key: int) -> None:
     """One key back to the screen's input: a window has no ungetch of its own and the module's needs the
@@ -2253,7 +2274,7 @@ def _peek_arrow(scr) -> str | None:
     arrow in either of its two forms is returned. Anything else goes back to the screen as its own keys,
     and the Esc stands: a cancel must never eat what was typed after it."""
     import curses
-    scr.timeout(20)
+    scr.timeout(READ_AHEAD_MS)
     try:
         second = scr.getch()
         if second == -1 or second not in (91, 79):            # ESC [ or ESC O heads an arrow
@@ -2282,7 +2303,7 @@ def _character(scr, first: int) -> str | None:
     nothing typed is ever eaten."""
     tail = 3 if first >= 0xF0 else 2 if first >= 0xE0 else 1
     body: list = []
-    scr.timeout(20)
+    scr.timeout(READ_AHEAD_MS)
     try:
         for _ in range(tail):
             byte = scr.getch()
@@ -2403,14 +2424,6 @@ def _loop(scr, tui: Tui) -> None:
             sym = _symbol(key)
             if sym is None:
                 continue
-        if sym == "pgup" or sym == "pgdn":
-            delta = -10 if sym == "pgup" else 10
-            if tui.page == "logs":
-                tui.follow = False
-                tui.log_scroll = max(0, tui.log_scroll + delta * max(1, tui._content_h))
-            else:
-                tui._move_focus(delta)
-            continue
         tui.key(sym)
 
 

@@ -751,6 +751,26 @@ class ArrowFallback(unittest.TestCase):
             self.assertEqual(dtui._peek_arrow(scr), want, seq)
             self.assertEqual(scr.timeouts, [dtui.READ_AHEAD_MS, 200])
 
+    def test_a_cursor_key_that_carries_parameters_is_the_arrow_it_is(self):
+        # terminals that name the modifiers or run a key protocol send ESC [ 1;1B and its kin: the
+        # sequence is read by its grammar, parameters and all, not by three fixed bytes
+        for seq, want in (((91, 49, 59, 49, 66), "down"),          # ESC [ 1;1B
+                          ((91, 49, 59, 53, 65), "up"),            # ESC [ 1;5A
+                          ((91, 49, 59, 53, 67), "right"),         # ESC [ 1;5C
+                          ((79, 66), "down"),                       # ESC O B
+                          ((91, 66), "down")):                      # ESC [ B
+            scr = self.FakeScr(list(seq))
+            self.assertEqual(dtui._peek_arrow(scr), want, seq)
+            self.assertEqual(scr.ungets, [], f"{seq}: a decoded arrow eats nothing")
+
+    def test_a_long_sequence_that_is_not_a_cursor_key_goes_back_whole(self):
+        # DEC mode queries and the like carry parameters and a final byte that is no arrow: every byte
+        # returns to the screen in order, and the Esc stands
+        seq = [91] + [0x31] * 14 + [0x68]                     # ESC [ 11111111111111h
+        scr = self.FakeScr(seq)
+        self.assertEqual(dtui._peek_arrow(scr), "esc")
+        self.assertEqual(scr.ungets, list(reversed(seq)))
+
     def test_a_lone_esc_stands(self):
         scr = self.FakeScr([])
         self.assertEqual(dtui._peek_arrow(scr), "esc")

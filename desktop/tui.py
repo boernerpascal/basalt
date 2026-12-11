@@ -2246,12 +2246,13 @@ def _init_colors() -> dict:
     return attrs
 
 
-RAW_ARROWS = {(91, 65): "up", (79, 65): "up",                 # ESC [ A and ESC O A, and their kin:
-              (91, 66): "down", (79, 66): "down",             # the arrows of a terminal that did not switch
-              (91, 67): "right", (79, 67): "right",          # to the application mode its terminfo describes
-              (91, 68): "left", (79, 68): "left",
-              (91, 72): "home", (79, 72): "home",
-              (91, 70): "end", (79, 70): "end"}
+# The final byte of a cursor key's sequence: what a terminal sends after the ESC [ or ESC O and any
+# parameters it carries. Terminals that name the modifiers or run a key protocol send the arrow with
+# parameters between -- ESC [ 1;1B, ESC [ 1;5B, ESC [ 27;2;5B -- so the screen reads the sequence by
+# its grammar -- parameters and intermediates until the final byte -- and not by three fixed bytes.
+ARROW_FINALS = {ord("A"): "up", ord("B"): "down", ord("C"): "right", ord("D"): "left",
+                ord("H"): "home", ord("F"): "end"}
+CSI_MAX_BYTES = 16                           # no cursor sequence is longer; a stream that is is not one
 
 # How long a moment ahead means: a terminal that sends its escape sequences whole has them in the
 # buffer together, but a client that writes a sequence a byte at a time -- or a link that splits it --
@@ -2270,29 +2271,40 @@ def _push_back(scr, key: int) -> None:
 
 
 def _peek_arrow(scr) -> str | None:
-    """An Esc the screen's terminfo did not decode: the bytes that follow are read a moment ahead, and an
-    arrow in either of its two forms is returned. Anything else goes back to the screen as its own keys,
-    and the Esc stands: a cancel must never eat what was typed after it."""
+    """An Esc the screen's terminfo did not decode: the bytes that follow are read a moment ahead, and a
+    cursor key in either of its two forms is returned -- by its grammar, so a sequence that carries
+    parameters (ESC [ 1;1B and its kin) is read as the arrow it is. Anything that is not a cursor key
+    goes back to the screen as its own keys, byte for byte in order, and the Esc stands: a cancel must
+    never eat what was typed after it."""
     import curses
     scr.timeout(READ_AHEAD_MS)
+    taken: list = []
+    sym: str | None = None
     try:
         second = scr.getch()
-        if second == -1 or second not in (91, 79):            # ESC [ or ESC O heads an arrow
-            if second != -1:
-                _push_back(scr, second)
-            return "esc"
-        third = scr.getch()
-        if third == -1:
-            _push_back(scr, second)
-            return "esc"
-        sym = RAW_ARROWS.get((second, third))
-        if sym is None:
-            _push_back(scr, third)
-            _push_back(scr, second)
-            return "esc"
-        return sym
+        if second != -1:
+            taken.append(second)
+            if second == 91:                        # ESC [ : parameters and intermediates, then a final
+                while len(taken) < CSI_MAX_BYTES:
+                    byte = scr.getch()
+                    if byte == -1:
+                        break
+                    taken.append(byte)
+                    if 0x20 <= byte < 0x40:         # a parameter (0x30..0x3F) or an intermediate (0x20..0x2F)
+                        continue
+                    sym = ARROW_FINALS.get(byte)    # the final byte: 0x40..0x7E
+                    break
+            elif second == 79:                      # ESC O : SS3, one final byte
+                byte = scr.getch()
+                if byte != -1:
+                    taken.append(byte)
+                    sym = ARROW_FINALS.get(byte)
     finally:
+        if sym is None:
+            for byte in reversed(taken):            # not a cursor key: every byte goes back as its own
+                _push_back(scr, byte)
         scr.timeout(200)
+    return sym if sym is not None else "esc"
 
 
 def _character(scr, first: int) -> str | None:

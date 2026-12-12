@@ -311,6 +311,22 @@ class WebLauncher(unittest.TestCase):
         m = dmain.LISTENING.search("[controller] listening on http://[::1]:8081/")
         self.assertEqual(m.group(1), "8081")
 
+    def test_without_a_binary_beside_it_the_launcher_runs_the_panel_itself(self):
+        """No Basalt binary beside the source tree: the panel is this source tree's own code, run by this
+        interpreter; the engine it starts is --engine-bin's, or the one a past start remembered."""
+        root = Path(self.tmp.name) / "fakeroot3"          # no bin/ at all
+        root.mkdir(parents=True)
+        port = free_port()
+        proc = mock.Mock()
+        proc.stdout = iter([f"[controller] listening on http://127.0.0.1:{port}/\n"])
+        with mock.patch.object(dmain, "ROOT", root), \
+                mock.patch.object(dmain.subprocess, "Popen", return_value=proc) as popen:
+            got_proc, got = dmain.start_panel(port)
+        self.assertIs(got_proc, proc)
+        self.assertEqual(got, port)
+        self.assertEqual(popen.call_args.args[0],
+                         [sys.executable, "-m", "serve.controller", "--port", str(port), "--daemon"])
+
     def test_a_later_window_finds_the_daemon_panel_of_this_pc(self):
         """A daemon panel that moved off the port asked for stays findable through the address it leaves in
         the data dir: a later window attaches instead of starting a second panel beside the first."""

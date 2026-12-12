@@ -1,8 +1,9 @@
 """The Basalt control panel's native window, terminal and web launcher: python3 -m desktop [--port N]
 [--web] [--tui] [--screenshot=PATH].
 
-The window attaches to a panel that already runs on this PC, or starts one (bin/basalt controller); --web opens
-the same panel in the browser and --tui runs it in the terminal, instead of in a window. A panel this launcher
+The window attaches to a panel that already runs on this PC, or starts one (bin/basalt controller, or the source
+tree's own panel when no Basalt binary is beside it); --web opens the same panel in the browser and --tui runs it
+in the terminal, instead of in a window. A panel this launcher
 starts is a daemon: it outlives the window, keeps the server it started, and ends by itself once that server is
 stopped and nothing asks for its state for a while -- so a later window finds it through the address it leaves in
 the data dir and attaches instead of starting a second one beside it. GTK 4 and libadwaita come from the system
@@ -56,13 +57,18 @@ def panel_url(host: str, port: int) -> str:
 
 
 def start_panel(port: int, engine_bin: str | None = None):
-    """Start bin/basalt controller and wait for it to say where it listens: (process, port). The panel is this
-    window's daemon: it outlives the window, keeps the server it started, and ends by itself once that server
-    is stopped and nothing asks for its state for a while; nothing here ties its death to this process."""
+    """Start the panel and wait for it to say where it listens: (process, port). With a Basalt binary beside
+    this source tree that is `bin/basalt controller`; without one the panel is this source tree's own code,
+    run by this interpreter. Either way the panel is this window's daemon: it outlives the window, keeps the
+    server it started, and ends by itself once that server is stopped and nothing asks for its state for a
+    while; nothing here ties its death to this process."""
     engine = ROOT / "bin" / ("basalt.exe" if os.name == "nt" else "basalt")
-    if not engine.is_file():
-        raise SystemExit(f"the engine binary is missing: {engine} (build Basalt first, or pass --engine-bin)")
-    argv = [str(engine), "controller", "--port", str(port), "--daemon"]
+    if engine.is_file():
+        argv = [str(engine), "controller", "--port", str(port), "--daemon"]
+    else:
+        # no Basalt binary beside this source tree: the panel runs from the source tree itself, and the engine
+        # it starts is --engine-bin's, or the one a past start remembered in the data dir
+        argv = [sys.executable, "-m", "serve.controller", "--port", str(port), "--daemon"]
     if engine_bin:
         argv += ["--engine-bin", engine_bin]
     # not the lifeline: the lifeline's death signal would end the panel with this launcher, and the panel must
@@ -71,7 +77,7 @@ def start_panel(port: int, engine_bin: str | None = None):
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                 cwd=str(ROOT), start_new_session=True)
     except OSError as e:
-        raise SystemExit(f"cannot start {engine}: {e.strerror or e}") from None
+        raise SystemExit(f"cannot start {argv[0]}: {e.strerror or e}") from None
     # a reader thread feeds the wait: a queue, not select on the pipe, because readline reads ahead and
     # would leave the bytes select needs in Python's own buffer
     lines: queue.Queue = queue.Queue()

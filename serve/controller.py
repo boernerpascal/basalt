@@ -204,6 +204,41 @@ def engine_bin_of(arg: str | None) -> str:
     return str(ROOT / "bin" / ("basalt.exe" if WINDOWS else "basalt"))
 
 
+def engine_bin_remember_path(data_dir: Path) -> Path:
+    """The file the engine choice survives in: --engine-bin outlives the daemon it was given to, so a later start
+    -- with or without the flag -- runs the same Basalt again."""
+    return data_dir / "engine-bin.json"
+
+
+def remember_engine_bin(data_dir: Path, engine_bin: str) -> None:
+    """Record the chosen engine binary. Best effort: a data dir that cannot be written loses the memory and
+    nothing else."""
+    try:
+        engine_bin_remember_path(data_dir).write_text(json.dumps({"engine_bin": engine_bin}) + "\n",
+                                                      encoding="utf-8")
+    except OSError:
+        pass
+
+
+def remembered_engine_bin(data_dir: Path) -> str | None:
+    """The engine binary a past --engine-bin chose, or None when nothing was remembered or the file is
+    unreadable."""
+    try:
+        data = json.loads(engine_bin_remember_path(data_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    v = data.get("engine_bin") if isinstance(data, dict) else None
+    return v if isinstance(v, str) and v.strip() else None
+
+
+def resolve_engine_bin(arg: str | None, data_dir: Path) -> str:
+    """The Basalt executable the panel starts: --engine-bin, else the one a past start chose, else bin/basalt
+    beside serve/ (with Windows' suffix)."""
+    if arg:
+        return engine_bin_of(arg)
+    return remembered_engine_bin(data_dir) or engine_bin_of(None)
+
+
 def profile_path(data_dir: Path, name) -> Path:
     """The profile file of `name` under `data_dir`; ValueError for a name that is not a plain file name."""
     if not isinstance(name, str) or not PROFILE_NAME.fullmatch(name) or name.split(".")[0].upper() in RESERVED_NAMES:
@@ -1247,7 +1282,8 @@ def build_parser_ap() -> argparse.ArgumentParser:
                     help="where profiles and run configs live (default: this PC's per-user data folder, "
                          "~/.local/share/basalt/controller on Linux, %%LOCALAPPDATA%%\\Basalt\\controller on Windows)")
     ap.add_argument("--engine-bin", metavar="BIN",
-                    help="the Basalt executable to start (default: bin/basalt beside serve/)")
+                    help="the Basalt executable to start; the choice is remembered in the data dir for later "
+                         "starts (default: bin/basalt beside serve/)")
     ap.add_argument("--open", action="store_true", help="open the panel in the browser once it listens")
     ap.add_argument("--daemon", action="store_true",
                     help="stay on as a background panel a GUI window started: it ends by itself once its server "
@@ -1263,7 +1299,9 @@ def main(argv=None) -> int:
               "surface and listens on this PC only (127.0.0.1, localhost or ::1)", file=sys.stderr)
         return 2
     data_dir = data_dir_of(a.data_dir)
-    engine_bin = engine_bin_of(a.engine_bin)
+    engine_bin = resolve_engine_bin(a.engine_bin, data_dir)
+    if a.engine_bin:
+        remember_engine_bin(data_dir, os.path.abspath(engine_bin))
     ctrl = Controller(a.host, a.port, data_dir, engine_bin, daemon=a.daemon)
     try:
         warning = ctrl.serve()

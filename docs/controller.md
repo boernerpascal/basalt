@@ -16,7 +16,9 @@ python -m serve.controller                 # the same page, run from the source 
 ```
 
 The panel runs in the source tree, like `basalt serve`, and starts the engine binary beside it (`bin/basalt`,
-`bin/basalt.exe` on Windows): build the engine first ([building](building.md)) or pass `--engine-bin`. Options:
+`bin/basalt.exe` on Windows): build the engine first ([building](building.md)) or pass `--engine-bin`. A given
+`--engine-bin` is remembered in the data dir, so later starts -- the daemon's own restarts and the next window --
+run the same Basalt again without the flag; a rebuild at that path is picked up as it is. Options:
 `--host` (a loopback address only), `--port`, `--data-dir`, `--engine-bin`, `--open`. It prints the address when it
 listens, and the server it starts stops with it.
 

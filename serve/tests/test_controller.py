@@ -123,6 +123,28 @@ class NamesAndDirs(unittest.TestCase):
         self.assertEqual(ctl.engine_bin_of("/given/bin"), "/given/bin")
         self.assertTrue(ctl.engine_bin_of(None).startswith(str(ROOT)))
 
+    def test_the_engine_choice_is_remembered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            # nothing remembered yet: the default beside serve/, and an unreadable memory is never fatal
+            self.assertIsNone(ctl.remembered_engine_bin(data))
+            self.assertEqual(ctl.resolve_engine_bin(None, data), ctl.engine_bin_of(None))
+            ctl.engine_bin_remember_path(data).parent.mkdir(parents=True, exist_ok=True)
+            ctl.engine_bin_remember_path(data).write_text("{not json", encoding="utf-8")
+            self.assertIsNone(ctl.remembered_engine_bin(data))
+            self.assertEqual(ctl.resolve_engine_bin(None, data), ctl.engine_bin_of(None))
+            # a remembered choice stands in for the flag, and the flag stands over the memory
+            ctl.remember_engine_bin(data, "/remembered/basalt")
+            self.assertEqual(ctl.remembered_engine_bin(data), "/remembered/basalt")
+            self.assertEqual(ctl.resolve_engine_bin(None, data), "/remembered/basalt")
+            self.assertEqual(ctl.resolve_engine_bin("/given/bin", data), "/given/bin")
+            # the memory is rewritten by the next given choice, and a data dir that cannot be written is only
+            # a lost memory
+            ctl.remember_engine_bin(data, "/newer/basalt")
+            self.assertEqual(ctl.remembered_engine_bin(data), "/newer/basalt")
+            ctl.remember_engine_bin(Path(tmp) / "no" / "such" / "dir", "/lost/basalt")
+            self.assertEqual(ctl.remembered_engine_bin(data), "/newer/basalt")
+
 
 class StartFixes(unittest.TestCase):
     """The fixes: a string port is what Basalt accepts and the panel must not refuse, a relative model path is

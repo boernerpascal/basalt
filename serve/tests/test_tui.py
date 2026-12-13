@@ -1481,7 +1481,9 @@ class LauncherTui(unittest.TestCase):
 
     def test_it_attaches_to_a_running_panel(self):
         port = self.free_port()
-        proc = subprocess.Popen([str(self.ROOT / "bin" / "basalt"), "controller", "--port", str(port),
+        # the panel of this source tree, as the launcher's own fallback starts it when no Basalt binary
+        # is beside the tree -- the test is about attaching to a panel that already runs, whatever runs it
+        proc = subprocess.Popen([sys.executable, "-m", "serve.controller", "--port", str(port),
                                  "--data-dir", str(Path(self.tmp.name) / "data")],
                                 cwd=str(self.ROOT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

@@ -354,7 +354,9 @@ class WebLauncher(unittest.TestCase):
 
     def test_web_attaches_and_leaves_the_panel_alone(self):
         port = free_port()
-        ctl = subprocess.Popen([str(self.root / "bin" / "basalt"), "controller", "--port", str(port),
+        # the panel of this source tree, as the launcher's own fallback starts it when no Basalt binary
+        # is beside the tree -- the test is about attaching to a panel that already runs, whatever runs it
+        ctl = subprocess.Popen([sys.executable, "-m", "serve.controller", "--port", str(port),
                                 "--data-dir", str(Path(self.tmp.name) / "d")],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=str(self.root))
 

@@ -397,6 +397,13 @@ class Lifecycle(unittest.TestCase):
     def test_sweeping_stale_scopes_is_safe_when_there_are_none(self):
         ctl.sweep_stale_scopes()                    # no basalt-managed units in the tests: it must not raise
 
+    def test_resetting_a_failed_scope_is_safe_when_there_is_none(self):
+        # a scope systemd does not know is not an error, and a unit name that is not loaded must never
+        # break the start that resets it: the reset runs before every scoped start, so it has to be a no-op
+        # on the common case
+        ctl._reset_failed_scope("basalt-managed-000000.scope")
+        self.assertTrue(ctl.scope_prefix())         # the prefix still comes back whole after the reset
+
     def test_the_sweep_only_touches_scopes_of_controllers_that_are_gone(self):
         dead = subprocess.Popen([sys.executable, "-c", "pass"]).wait()
         units = (f"basalt-managed-{os.getpid()}.scope loaded active running\n"

@@ -684,7 +684,19 @@ def scope_prefix() -> list[str]:
     pressure instead of whatever desktop the panel lives in. Empty elsewhere -- no such scope to be had."""
     if sys.platform != "linux" or not os.environ.get("XDG_RUNTIME_DIR") or shutil.which("systemd-run") is None:
         return []
+    _reset_failed_scope(f"basalt-managed-{os.getpid()}.scope")
     return ["systemd-run", "--user", "--scope", "--quiet", f"--unit=basalt-managed-{os.getpid()}"]
+
+
+def _reset_failed_scope(unit: str) -> None:
+    """A scope that ended in failure -- an oom-kill, a crash -- stays loaded in systemd under its name, and a
+    transient unit whose name is already loaded refuses every later start with it. The panel's scope carries its
+    own pid, so one failed server would block every start this panel makes after it; the unit is reset before
+    its name is used again. Best effort: a unit systemd does not know is not an error."""
+    try:
+        subprocess.run(["systemctl", "--user", "reset-failed", unit], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def stale_scope_units(units: str, mine: int) -> list[str]:

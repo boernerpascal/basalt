@@ -23,7 +23,7 @@ Keys (also on the help page, ?):
   PgUp / PgDn    move a page at a time    Esc          close, cancel, clear
   q              quit (the panel and its server stay on)     ?   this help
   Settings page: p/S/d profiles, M/R/F registered models, i/o import/export, m the panel's port
-  Logs page:     Up/Down scroll, f follows again
+  Logs page:     Up/Down scroll; following resumes when the scrolling stops, f toggles
 
 Look: the page's own, in the terminal's terms. serve/web/app.css states Basalt's tokens and PALETTE below
 carries each one at the 256-colour entry nearest it; the marks are the ones every monospace font a terminal
@@ -46,6 +46,7 @@ from .api import Api, ApiError
 
 POLL_S = 1.5                       # how often the panel's state and log are asked for
 LOG_LINES_MAX = 400                # the log page keeps a bounded view, like the window's
+LOG_RESUME_S = 3.0                 # the log follows again this long after the last scroll key
 RECENT_MAX = 20                    # the overview's activity card reads the last few
 INFO_DEBOUNCE_S = 0.35             # a typed model path is asked about once it rests
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -305,6 +306,7 @@ class Tui:
         self.log_cursor = 0
         self.log_scroll = 0                       # the log page's top offset; follow parks it at the bottom
         self.follow = True
+        self._log_scroll_at = 0.0                 # the last scroll key's moment; following resumes after it
         self.page = "main"
         self.focus: dict[str, int] = {p: 0 for p in PAGES}
         self.overlay: dict | None = None          # the open picker/confirm/help, or None
@@ -472,6 +474,18 @@ class Tui:
             self.append_log(lines)
         self.drain()
         self._check_info()
+        self._resume_follow()
+
+    def _resume_follow(self) -> None:
+        """Reading backwards is a pause, and a terminal returns to the newest line when the reading stops:
+        the log follows again LOG_RESUME_S after the last scroll key. The check lives here, on the loop's
+        clock, so the frame itself stays what it laid out -- twice, saying the same thing twice."""
+        if self.follow or not self._log_scroll_at:
+            return
+        if time.time() - self._log_scroll_at >= LOG_RESUME_S:
+            self.follow = True
+            self._log_scroll_at = 0.0
+            self.log_scroll = max(0, len(self.log_lines))
 
     def apply_state(self, st: dict) -> None:
         rc = st.get("running_config")
@@ -1207,7 +1221,7 @@ class Tui:
             # on a terminal whose arrows do not arrive
             delta = -10 if sym == "pgup" else 10
             if self.page == "logs":
-                self.follow = False
+                self._log_pause()
                 self.log_scroll = max(0, self.log_scroll + delta * max(1, self._content_h))
             else:
                 self._move_focus(delta)
@@ -1305,18 +1319,25 @@ class Tui:
         if f["key"] == "model":
             self._schedule_info()
 
+    def _log_pause(self) -> None:
+        """The reading backwards the user asked for: following rests, and the moment of the last scroll
+        key is kept so the log can follow again when the scrolling stops."""
+        self.follow = False
+        self._log_scroll_at = time.time()
+
     def _logs_key(self, sym: str) -> None:
-        if sym == "up":
-            self.follow = False
-            self.log_scroll = max(0, self.log_scroll - 1)
-        elif sym == "down":
-            self.follow = False
-            limit = max(0, len(self.log_lines) - 1)
-            self.log_scroll = min(self.log_scroll + 1, limit)
+        if sym in ("up", "down"):
+            self._log_pause()
+            if sym == "up":
+                self.log_scroll = max(0, self.log_scroll - 1)
+            else:
+                limit = max(0, len(self.log_lines) - 1)
+                self.log_scroll = min(self.log_scroll + 1, limit)
         elif sym == "f":
             self.follow = not self.follow
             if self.follow:
                 self.log_scroll = max(0, len(self.log_lines))
+                self._log_scroll_at = 0.0
 
     def _input_key(self, sym: str) -> None:
         im = self.input_mode

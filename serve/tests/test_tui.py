@@ -724,6 +724,31 @@ class GeneralKeys(unittest.TestCase):
         self.t.key("f")
         self.assertTrue(self.t.follow)
 
+    def test_the_log_follows_again_a_moment_after_the_last_scroll(self):
+        self.t._show_page("logs")
+        self.t.append_log([{"t": time.time(), "src": "e", "lvl": "info", "msg": "x"}] * 5)
+        self.t.key("up")
+        self.assertFalse(self.t.follow)
+        self.assertGreater(self.t._log_scroll_at, 0.0)
+        # within the pause the reading keeps its place ...
+        self.t._resume_follow()
+        self.assertFalse(self.t.follow)
+        # ... and a moment after the last scroll key the terminal follows the newest line again
+        self.t._log_scroll_at = time.time() - dtui.LOG_RESUME_S - 1
+        self.t._resume_follow()
+        self.assertTrue(self.t.follow)
+        self.assertEqual(self.t._log_scroll_at, 0.0)
+        self.assertEqual(self.t.log_scroll, len(self.t.log_lines))
+
+    def test_a_page_at_a_time_also_pauses_the_log_and_f_still_toggles(self):
+        self.t._show_page("logs")
+        self.t.key("pgup")
+        self.assertFalse(self.t.follow)
+        self.assertGreater(self.t._log_scroll_at, 0.0)
+        self.t.key("f")
+        self.assertTrue(self.t.follow)
+        self.assertEqual(self.t._log_scroll_at, 0.0)
+
 class ArrowFallback(unittest.TestCase):
     """The arrow keys of a terminal that did not switch to the application mode its terminfo describe arrive
     as raw bytes; _peek_arrow decodes them and gives back anything that is not one of them."""

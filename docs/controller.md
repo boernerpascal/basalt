@@ -101,8 +101,8 @@ the model it last opened on -- remembered in the data dir's `tui.json` -- else o
 else on the machine's `defaults.json`.
 
 Everything else lives on the Settings page: the rest of the form in its groups, the registry, the profiles,
-import and export, and the panel's port. The Logs page follows the server's output like a terminal until it
-is scrolled back; f follows again. `?` lists the keys; in short: Tab and 1-3 move between the pages, Up/Down
+import and export, and the panel's port. The Logs page follows the server's output like a terminal: scrolling
+back pauses it, and it follows the newest line again a moment after the last scroll; f toggles following. `?` lists the keys; in short: Tab and 1-3 move between the pages, Up/Down
 move over the rows, Enter acts on the focused row, Left/Right flip the model, step the context and the
 parallel requests and cycle a select's options, s and x start and stop the server from any page, PgUp/PgDn
 move a page at a time, Esc closes, cancels or clears, and q quits. On the Settings page, p/S/d pick, save and

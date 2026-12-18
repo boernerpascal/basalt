@@ -317,6 +317,35 @@ class Validation(unittest.TestCase):
                "server": {"host": "127.0.0.1", "port": 8080}}
         self.assertEqual(ctl.validate_config(cfg, self.dir / "runs"), [])
 
+    def test_a_mistral5_style_config_is_valid(self):
+        """runm5.sh's settings (Mistral 5 Nano, run on its own engine) pass the panel's parser as they are."""
+        cfg = {"version": 2,
+               "models": [{"alias": "mistral-5-nano", "model": self.model, "gpu": "0", "kv": "fp8",
+                           "max-context": 262144, "max-running": 1, "vision": "off", "reasoning-effort": "high",
+                           "temperature": 1.0, "top-p": 1.0, "min-p": 0.005}],
+               "engine": {"spec": 4, "ram-reserve-mib": 2048},
+               "server": {"host": "127.0.0.1", "port": 8080}}
+        self.assertEqual(ctl.validate_config(cfg, self.dir / "runs"), [])
+
+    def test_model_info_of_an_architecture_the_server_does_not_know(self):
+        """A pack of an architecture newer than this tree's server reads as a model file (name, arch, sampling),
+        not as an error: a registered model's own engine runs it. Its vision is unknown (None)."""
+        class Pack:
+            sections = {"meta": None}
+
+            def __init__(self, _path):
+                pass
+
+            def read(self, _name):
+                return json.dumps({"name": "Mistral-5-Nano-Preview MXFP4",
+                                   "gguf_kv": {"general.architecture": "mistral5"}}).encode()
+        with mock.patch.object(ctl, "ModelFile", Pack):
+            info = ctl.model_info(self.model)
+        self.assertIsNone(info["error"])
+        self.assertEqual(info["arch"], "mistral5")
+        self.assertEqual(info["name"], "Mistral-5-Nano-Preview MXFP4")
+        self.assertIsNone(info["vision"])
+
     def test_basalts_own_errors_come_back(self):
         def err(**entry):
             return ctl.validate_config(make_cfg(self.model, 8080, **entry), self.dir / "runs")
@@ -545,6 +574,45 @@ class Lifecycle(unittest.TestCase):
             self.ctl.start(make_cfg(self.model, free_port()), "t")
         self.assertIn("engine binary is missing", str(cm.exception))
 
+    def test_a_registered_model_runs_on_its_own_engine(self):
+        """A registered model may name the engine binary that runs its pack (an architecture the panel's own
+        engine lacks): a start of that pack, under any name, runs on it; saving the form again keeps it; ""
+        clears it; a missing one is refused at registration and named at start."""
+        engine = self.dir / "m5n" / "bin" / "basalt"
+        engine.parent.mkdir(parents=True)
+        engine.write_text("#!/bin/sh\n")
+        other = self.dir / "other.basalt"
+        other.write_bytes(b"\x00" * 16)
+        self.ctl.register_model("Nano", make_cfg(self.model, 8080), engine_bin=str(engine))
+        self.assertEqual(self.ctl.load_models()[0]["engine_bin"], str(engine))
+        self.ctl.register_model("Nano", make_cfg(self.model, 8081))         # the form saved again: engine kept
+        self.assertEqual(self.ctl.load_models()[0]["engine_bin"], str(engine))
+        self.assertEqual(self.ctl.engine_for(make_cfg(self.model, 1)), str(engine))
+        self.assertEqual(self.ctl.engine_for(make_cfg(str(other), 1)), "/nonexistent/basalt")
+        self.assertEqual(self.ctl.engine_for({"version": 2, "models": [{}]}), "/nonexistent/basalt")
+        with self.assertRaises(ValueError) as cm:
+            self.ctl.register_model("Gone", make_cfg(self.model, 8080), engine_bin=str(self.dir / "nope"))
+        self.assertIn("engine binary is missing", str(cm.exception))
+        self.assertEqual([m["name"] for m in self.ctl.load_models()], ["Nano"])
+
+        port = free_port()
+        self.ctl.start(make_cfg(self.model, port), "any name", spawn_argv=self.spawn)
+        wait_for(lambda: self.ctl.state()["state"] == "ready", "ready")
+        st = self.ctl.state()
+        self.assertEqual(st["engine_bin"], str(engine))                      # the running server's engine
+        self.assertTrue(st["engine_bin_found"])
+        self.ctl.managed.stop_sync(grace=5)
+        self.assertEqual(self.ctl.state()["engine_bin"], "/nonexistent/basalt")   # stopped: the panel's own
+
+        engine.unlink()
+        with self.assertRaises(ValueError) as cm:
+            self.ctl.start(make_cfg(self.model, free_port()), "t")
+        self.assertIn(str(engine), str(cm.exception))
+        self.assertIn("registered model's own engine", str(cm.exception))
+        self.ctl.register_model("Nano", make_cfg(self.model, 8080), engine_bin="")   # cleared
+        self.assertNotIn("engine_bin", self.ctl.load_models()[0])
+        self.assertEqual(self.ctl.engine_for(make_cfg(self.model, 1)), "/nonexistent/basalt")
+
     def test_a_config_without_a_port_is_checked_against_basalt_s_default(self):
         """An omitted server port means Basalt's own default, 8080; the check must name that port, never None."""
         if ctl.port_free("127.0.0.1", 8080):
@@ -708,6 +776,13 @@ class HttpGuards(unittest.TestCase):
         self.assertEqual(body["models"], [])
         code, _, _ = self.panel.request("DELETE", "/api/models?name=nope")
         self.assertEqual(code, 404)
+        code, body, _ = self.panel.request("POST", "/api/models",
+                                           body={"name": "Nano", "config": cfg, "engine_bin": self.model})
+        self.assertEqual(code, 200)
+        self.assertEqual(body["models"][0]["engine_bin"], self.model)     # any existing file stands in for a binary
+        code, body, _ = self.panel.request("POST", "/api/models",
+                                           body={"name": "Nano", "config": cfg, "engine_bin": 7})
+        self.assertEqual(code, 400)
 
     def test_the_dropdown_is_seeded_from_the_machines_defaults_and_never_overwrites(self):
         seed = self.dir / "seed"

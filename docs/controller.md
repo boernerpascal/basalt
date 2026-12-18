@@ -183,6 +183,14 @@ pack path, alias and settings -- under a name, validated by Basalt's own parser 
 in the dropdown loads its path and settings back into the form. A machine whose defaults.json describes a pack gets
 that pack in the dropdown on the first start, and what is registered is never overwritten; Forget removes an entry.
 
+A registered model may also name its own engine: `engine_bin` beside `config` in its models.json entry (or in the
+`POST /api/models` body), the Basalt binary that runs its pack -- for an architecture the panel's engine does not
+have yet, such as one still on a branch. Any start of that pack file runs on it, from the page, the window or the
+terminal, whatever name the start carries; the header's engine line shows the running server's engine. Registering
+the model again from the form keeps the engine it had; `"engine_bin": ""` clears it. A model file whose
+architecture the panel's own server does not know still reads as a model file (name, architecture, size), with no
+verdict on its vision.
+
 ## Security
 
 - The panel binds a loopback address only (`127.0.0.1`, `localhost`, `::1`); a `--host` beyond this PC is refused.

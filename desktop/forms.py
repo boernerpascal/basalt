@@ -178,7 +178,10 @@ def field_warnings(values: dict, model_info, panel_port) -> dict:
         out["model"] = ("ok", f"{info.get('name') or 'model file'}" + (f" · {' · '.join(bits)}" if bits else ""))
     vision = str(values.get("vision") or "").strip().lower()
     vis = info.get("vision") or {}
-    if model and vision and vision != "off":
+    # a read header whose vision is None: an architecture the panel's server does not know (a registered model's
+    # own engine runs it), so what that engine takes is not the panel's to judge
+    unknown = info.get("exists") and "vision" in info and info["vision"] is None
+    if model and vision and vision != "off" and not unknown:
         if not vis.get("projector"):
             out["vision"] = ("err", "this model file has no vision projector; Basalt refuses vision at start")
         elif vis.get("engine_only") and vision != "dynamic":

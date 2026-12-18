@@ -121,6 +121,14 @@ class FormLogic(unittest.TestCase):
         quiet = forms.field_warnings({"model": "/m", "gpu": "0"}, None, 8081)
         self.assertEqual(quiet, {})
 
+    def test_an_architecture_the_panel_does_not_know_gets_no_vision_verdict(self):
+        """model_info reads vision None for an architecture newer than the panel's server (a registered model's
+        own engine runs it): the form neither refuses its vision nor says its file has no projector."""
+        info = {"exists": True, "name": "nano", "size": 55 * 1024 ** 3, "arch": "mistral5", "vision": None}
+        warn = forms.field_warnings({"model": "/m", "vision": "dynamic", "gpu": "0"}, info, 8090)
+        self.assertNotIn("vision", warn)
+        self.assertEqual(warn["model"][0], "ok")
+
     def test_gpu_warnings_match_check_gpu(self):
         """The form warns of what Basalt's own check_gpu refuses, and of nothing else: gpu "all" leaves the
         card count to the engine (no warning), one card with a mode or with shares is refused, and pool

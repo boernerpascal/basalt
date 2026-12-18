@@ -851,6 +851,14 @@ class ArrowFallback(unittest.TestCase):
         self.assertIsNone(dtui._character(scr, 0xE0))
         self.assertEqual(scr.ungets, [0x80, 0x80])      # and they go back in order
 
+    def test_an_interrupted_multibyte_sequence_restores_every_taken_byte(self):
+        scr = self.FakeScr([0xB8, 120])                # E4 B8 ... then a key of its own
+        self.assertIsNone(dtui._character(scr, 0xE4))
+        self.assertEqual(scr.ungets, [120, 0xB8])       # stack order: the next read is 0xB8, then 120
+        scr = self.FakeScr([0xB8, -1])                  # a timeout after one continuation byte
+        self.assertIsNone(dtui._character(scr, 0xE4))
+        self.assertEqual(scr.ungets, [0xB8])
+
     def test_a_stray_continuation_byte_is_dropped_rather_than_decoded(self):
         self.assertEqual(dtui._symbol(0x80), None)      # _loop only assembles from a start byte
         self.assertEqual(dtui._symbol(0xBF), None)
@@ -875,6 +883,46 @@ class Cells(unittest.TestCase):
         self.assertEqual(dtui._cut("中文", 3), "中")           # the second would not fit whole
         self.assertEqual(dtui._cut("abc", 0), "")
         self.assertEqual(dtui._cut("", 5), "")
+
+    def test_an_edit_window_keeps_a_long_wide_ending_and_its_caret(self):
+        text = "x" * 60 + "中"
+        shown, caret = dtui._edit_window(text, 60, 14)
+        self.assertEqual(shown, "x" * 12 + "中")
+        self.assertEqual(caret, 12)
+        self.assertEqual(_char_at(shown, caret), "中")
+        shown, caret = dtui._edit_window(text, 61, 14)
+        self.assertEqual(shown, "x" * 11 + "中")
+        self.assertEqual(caret, 13)
+        self.assertLessEqual(dtui._cells(shown), 14)
+
+    def test_an_unbroken_token_is_split_without_losing_its_ending(self):
+        for word in ("x" * 50, "模型" * 30):
+            lines = dtui.Tui._words(word, 20)
+            self.assertGreater(len(lines), 1)
+            self.assertEqual("".join(lines), word)
+            for line in lines:
+                self.assertLessEqual(dtui._cells(line), 20)
+
+    def test_drawing_advances_by_cells_not_characters(self):
+        class Screen:
+            def __init__(self):
+                self.writes = []
+            def getmaxyx(self):
+                return 1, 10
+            def erase(self):
+                pass
+            def addstr(self, y, x, text, attrs):
+                self.writes.append((y, x, text))
+            def refresh(self):
+                pass
+        class Frame:
+            def frame(self, w, h):
+                return [[("中", "text"), ("x", "text")]]
+            def input_cursor(self, w, h):
+                return None
+        scr = Screen()
+        dtui._draw(scr, Frame(), {})
+        self.assertEqual(scr.writes, [(0, 0, "中"), (0, 2, "x")])
 
     def test_a_wide_value_never_reaches_past_the_screen(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1204,6 +1252,17 @@ class Holds(unittest.TestCase):
         rows = self.t._banner_lines(40, 1)
         self.assertEqual(len(rows), 1)
         self.assertIn("more", "".join(text for text, _ in rows[0]))
+        # An unbroken token is folded with the tail's width reserved: the visible prefix and the
+        # omitted-row count describe the whole token, rather than clipping the visible row as well.
+        self.t._say("err", "x" * 100)
+        row = self.t._banner_lines(40, 1)[0]
+        visible = next(text for text, _style in row if "x" in text).rstrip()
+        tail = next(text for text, _style in row if "more" in text)
+        omitted = int(re.search(r"(\d+) more", tail).group(1))
+        room = 40 - self.t.GUT - 3 - len("Esc clears")
+        folded = self.t._words("x" * 100, room - len(tail))
+        self.assertEqual(len(visible), len(folded[0]))
+        self.assertEqual(omitted, len(folded) - 1)
 
     def test_a_banner_never_costs_a_page_its_own_keys(self):
         # however long the message, the page's own keys stay on the screen

@@ -35,6 +35,8 @@ let FIELDS = [];
 const GROUPS = { model: "#g-model", sample: "#g-sample", server: "#g-server", mem: "#g-mem", draft: "#g-draft" };
 const SECTIONS = { entry: "models[0]", engine: "engine", server: "server" };
 const BIG_CONTEXT = 131072;                    // above this, the KV cache and a long conversation are worth a word
+const INT_RE = /^[+-]?[0-9]+$/;
+const FLOAT_RE = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
 
 let base = null;                 // the config object the form edits (imported or loaded), kept for preservation
 let savedJson = null;            // the config as last saved or loaded, for the unsaved note
@@ -46,6 +48,9 @@ let state = { state: "stopped" };
 let defaultsCfg = null;         // the data dir's defaults.json, what a new settings page opens with
 let defaultsError = "";         // what the panel said when that file could not be read
 let logCursor = 0;
+let infoGeneration = 0;          // invalidates model-info answers from an older path
+let profileGeneration = 0;       // invalidates profile answers from an older selection
+let profileRequest = "";
 let currentPage = "overview";   // which workspace page the shell shows
 const RECENT = [];              // the last few log lines, for the overview's activity card
 const PAGE_IDS = ["overview", "model", "generation", "server", "advanced", "logs"];
@@ -86,6 +91,8 @@ function buildForm() {
     box.append(lab, input, hint);
     $(GROUPS[f.group]).append(box);
     input.addEventListener("input", onFieldChange);
+    input.addEventListener("input", invalidateProfileLoad);
+    input.addEventListener("change", invalidateProfileLoad);
     if (f.key === "model") {
       // what the pack says follows the typed path; fetchModelInfo debounces itself
       input.addEventListener("input", fetchModelInfo);
@@ -141,35 +148,54 @@ function buildConfig() {
     if (shared && f.where !== "server") {
       where = (f.key in s.entry) ? "entry" : (f.key in s.engine) ? "engine" : f.where;
     }
-    if (!shared) {
-      delete s.entry[f.key];
-      delete s.engine[f.key];
-      delete s.server[f.key];
-    }
     let v;
     if (f.type === "int") {
+      if (!INT_RE.test(raw)) {
+        errors.push(`${f.label}: expected a whole number, not ${raw}`);
+        continue;
+      }
       v = Number(raw);
       if (!Number.isInteger(v)) {
         errors.push(`${f.label}: expected a whole number, not ${raw}`);
         continue;
       }
     } else if (f.type === "float") {
+      if (!FLOAT_RE.test(raw)) {
+        errors.push(`${f.label}: expected a number, not ${raw}`);
+        continue;
+      }
       v = Number(raw);
       if (!Number.isFinite(v)) {
         errors.push(`${f.label}: expected a number, not ${raw}`);
         continue;
       }
     } else if (f.type === "tri") {
+      if (raw !== "true" && raw !== "false") {
+        errors.push(`${f.label}: expected true or false, not ${raw}`);
+        continue;
+      }
       v = raw === "true";
     } else {
       v = raw;
+    }
+    // Only a valid value clears the old copies. A bad edit must not erase the setting it could not parse.
+    if (!shared) {
+      delete s.entry[f.key];
+      delete s.engine[f.key];
+      delete s.server[f.key];
     }
     s[where][f.key] = v;
   }
   return { cfg, errors };
 }
 
+function invalidateProfileLoad() {
+  profileGeneration += 1;
+  profileRequest = "";
+}
+
 function applyConfig(cfg) {
+  invalidateProfileLoad();
   base = cfg;
   for (const f of FIELDS) {
     const input = inputOf(f);
@@ -189,6 +215,7 @@ function applyConfig(cfg) {
   fillPlaceholders();
   showKept();
   onFieldChange();
+  fetchModelInfo();
 }
 
 /* The settings an imported file keeps but the form does not edit: listed, never touched. */
@@ -447,18 +474,29 @@ async function api(method, url, body) {
 
 /* ---- the model file's own words ---- */
 let infoTimer = null;
+function currentModelPath() {
+  const field = FIELDS.find((f) => f.key === "model");
+  return field ? (inputOf(field).value || "").trim() : "";
+}
 function fetchModelInfo() {
   clearTimeout(infoTimer);
+  infoTimer = null;
+  const generation = ++infoGeneration;
+  const path = currentModelPath();
+  modelInfo = null;                       // clear old pack words as soon as the path changes
+  fillPlaceholders();
+  onFieldChange();
+  if (!path) return;
   infoTimer = setTimeout(async () => {
-    const path = (inputOf(FIELDS.find((f) => f.key === "model")).value || "").trim();
-    modelInfo = null;
-    fillPlaceholders();
-    if (!path) { onFieldChange(); return; }
+    infoTimer = null;
+    let info;
     try {
-      modelInfo = await api("GET", "/api/model-info?path=" + encodeURIComponent(path));
+      info = await api("GET", "/api/model-info?path=" + encodeURIComponent(path));
     } catch (e) {
-      modelInfo = { error: e.message };
+      info = { error: e.message };
     }
+    if (generation !== infoGeneration || path !== currentModelPath()) return;
+    modelInfo = info;
     fillPlaceholders();
     onFieldChange();
   }, 350);
@@ -485,7 +523,18 @@ async function refreshProfiles(select) {
 }
 
 async function loadProfile(name) {
-  const r = await api("GET", "/api/profile?name=" + encodeURIComponent(name));
+  const generation = ++profileGeneration;
+  profileRequest = name;
+  let r;
+  try {
+    r = await api("GET", "/api/profile?name=" + encodeURIComponent(name));
+  } catch (e) {
+    if (generation === profileGeneration && profileRequest === name) throw e;
+    return;
+  }
+  if (generation !== profileGeneration || profileRequest !== name) return;
+  // applyConfig invalidates this request as a config replacement; keep it outside the fetch catch so a
+  // malformed answer is still reported instead of looking like a stale response.
   applyConfig(r.config);
   // the note compares the form's canonical rebuild against what was loaded: a file that keeps a form key
   // somewhere else, or in another order, is the same settings, and must not read as unsaved changes
@@ -493,7 +542,6 @@ async function loadProfile(name) {
   updateNotes();
   $("#pname").value = name;
   hideMsg();
-  fetchModelInfo();
 }
 
 async function saveProfile() {
@@ -548,7 +596,6 @@ async function importConfig() {
   $("#pname").value = stem.slice(0, 64);
   savedJson = stableJson(buildConfig().cfg);
   updateNotes();
-  fetchModelInfo();
   showMsg("ok", "imported", (r.notes && r.notes.length ? r.notes : ["the config loaded; settings the form does not edit are kept"]));
 }
 
@@ -585,6 +632,7 @@ async function movePanel() {
     showMsg("err", "the panel cannot move", e.errors || [e.message]);
   } finally {
     busy = false;
+    renderButtons();
   }
 }
 
@@ -740,15 +788,17 @@ async function pollLogs() {
   try {
     let r;
     try {
-      r = await api("GET", `/api/logs?after=${logCursor}&limit=300`);
+      const url = logCursor ? `/api/logs?after=${logCursor}&limit=300` : "/api/logs?limit=300";
+      r = await api("GET", url);
     } catch { return; }
-    if (!r.lines || !r.lines.length) { logCursor = r.last || logCursor; return; }
+    const last = Number.isInteger(r.last) ? r.last : logCursor;
+    if (!r.lines || !r.lines.length) { logCursor = last; return; }
     const log = $("#log");
     log.querySelector(".empty")?.remove();
     const follow = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
     log.append(...r.lines.map(logLine));
     while (log.childElementCount > MAXLOG) log.firstChild.remove();
-    logCursor = r.last;
+    logCursor = last;
     if (follow) log.scrollTop = log.scrollHeight;
     RECENT.push(...r.lines);
     while (RECENT.length > 20) RECENT.shift();
@@ -789,14 +839,12 @@ function init() {
     if (defaultsError)
       showMsg("warn", "the defaults file could not be read",
               [defaultsError, "the form opens empty; repair it in the data dir or remove it"]);
-    fetchModelInfo();                    // the overview's model card reads the pack the way a typed path does
     loadModels();
   $("#model-select").addEventListener("change", () => {
     const m = MODELS.find((x) => x.name === $("#model-select").value);
     $("#forget-model").disabled = !m;
     if (m) {
       applyConfig(JSON.parse(JSON.stringify(m.config)));
-      fetchModelInfo();                 // the overview's name and chips read the newly selected pack
     }
   });
   $("#reg-model").addEventListener("click", registerModel);

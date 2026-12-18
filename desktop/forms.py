@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import re
 
 BIG_CONTEXT = 131072                    # above this, the KV cache and a long conversation are worth a word
 SECTION_NAMES = {"entry": "models[0]", "engine": "engine", "server": "server"}
+_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
 
 
 def basename(path: str) -> str:
@@ -76,25 +80,34 @@ def build_config(base, fields, values: dict):
         where = f["where"]
         if shared and where != "server":
             where = "entry" if f["key"] in s["entry"] else ("engine" if f["key"] in s["engine"] else f["where"])
-        if not shared:
-            for section in s.values():
-                section.pop(f["key"], None)
         if f["type"] == "int":
+            if not _INT_RE.fullmatch(raw):
+                errors.append(f"{f['label']}: expected a whole number, not {raw}")
+                continue
             try:
                 v = int(raw)
             except ValueError:
                 errors.append(f"{f['label']}: expected a whole number, not {raw}")
                 continue
         elif f["type"] == "float":
-            try:
-                v = float(raw)
-            except ValueError:
+            if not _FLOAT_RE.fullmatch(raw):
+                errors.append(f"{f['label']}: expected a number, not {raw}")
+                continue
+            v = float(raw)
+            if not math.isfinite(v):
                 errors.append(f"{f['label']}: expected a number, not {raw}")
                 continue
         elif f["type"] == "tri":
+            if raw not in ("true", "false"):
+                errors.append(f"{f['label']}: expected true or false, not {raw}")
+                continue
             v = raw == "true"
         else:
             v = raw
+        # Only a valid value clears the old copies. A bad edit must not erase the setting it could not parse.
+        if not shared:
+            for section in s.values():
+                section.pop(f["key"], None)
         s[where][f["key"]] = v
     return cfg, errors
 

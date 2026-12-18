@@ -125,10 +125,21 @@ class Buffer(unittest.TestCase):
         lines, last = b.since(7)
         self.assertEqual([x["id"] for x in lines], [8, 9, 10])
         self.assertEqual(b.since(10), ([], 10))
-        lines, last = b.since(0, limit=4)                                  # the newest four, oldest first
+        lines, last = b.since(0, limit=4)                                  # an explicit cursor pages forward
+        self.assertEqual([x["id"] for x in lines], [1, 2, 3, 4])
+        self.assertEqual(last, 4)
+        lines, last = b.since(last, limit=4)
+        self.assertEqual([x["id"] for x in lines], [5, 6, 7, 8])
+        self.assertEqual(last, 8)
+        lines, last = b.since(last, limit=4)
+        self.assertEqual([x["id"] for x in lines], [9, 10])
+        self.assertEqual(last, 10)
+        lines, last = b.since(limit=4)                                     # no cursor: the initial newest tail
         self.assertEqual([x["id"] for x in lines], [7, 8, 9, 10])
         self.assertEqual(last, 10)
-        self.assertEqual(LogBuffer().since(0), ([], 0))
+        self.assertEqual(LogBuffer().since(), ([], 0))
+        self.assertEqual(b.since(0, limit=0), ([], 0))
+        self.assertEqual(b.since(4, limit=0), ([], 4))
 
     def test_ansi_is_removed_and_long_lines_cut(self):
         b = LogBuffer()

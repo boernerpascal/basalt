@@ -69,6 +69,32 @@ class FormLogic(unittest.TestCase):
         cfg2, errors2 = forms.build_config(base, FIELDS, bad)
         self.assertIn("whole number", errors2[0])
 
+    def test_invalid_values_are_refused_without_erasing_the_base(self):
+        tri = next(f for f in FIELDS if f["key"] == "resident-experts")
+        ctx = next(f for f in FIELDS if f["key"] == "max-context")
+        base = {"version": 2, "models": [{}], "engine": {"resident-experts": "maybe", "max-context": 512}}
+        values = {f["key"]: "" for f in (tri, ctx)}
+        values.update({"resident-experts": "maybe", "max-context": "0x10"})
+        cfg, errors = forms.build_config(base, [tri, ctx], values)
+        self.assertEqual(cfg["engine"]["resident-experts"], "maybe")
+        self.assertEqual(cfg["engine"]["max-context"], 512)
+        self.assertEqual(len(errors), 2)
+        values["max-context"] = "1e3"
+        cfg, errors = forms.build_config(base, [tri, ctx], values)
+        self.assertEqual(cfg["engine"]["max-context"], 512)
+        self.assertTrue(any("whole number" in e for e in errors))
+
+    def test_float_parsing_rejects_non_finite_and_hex_but_accepts_exponents(self):
+        field = {"key": "temperature", "where": "entry", "type": "float", "label": "Temperature"}
+        base = {"version": 2, "models": [{"temperature": 0.2}]}
+        for raw in ("nan", "inf", "-Infinity", "0x10"):
+            cfg, errors = forms.build_config(base, [field], {"temperature": raw})
+            self.assertEqual(cfg["models"][0]["temperature"], 0.2, raw)
+            self.assertEqual(len(errors), 1, raw)
+        cfg, errors = forms.build_config(base, [field], {"temperature": "1e3"})
+        self.assertEqual(errors, [])
+        self.assertEqual(cfg["models"][0]["temperature"], 1000.0)
+
     def test_several_models_keep_their_sections(self):
         """With more than one model a form key keeps the section the file put it in: moving the first model's
         key into the shared engine would apply it to every other model, and moving a shared engine key into

@@ -136,6 +136,9 @@ class PanelApp(Adw.Application):
         self.state_text = "stopped"
         self.last_state: dict = {}
         self._model_timer = None
+        self._model_info_generation = 0
+        self._profile_generation = 0
+        self._profile_request = ""
         self.log_end_mark = None
 
     def _first_size(self) -> tuple[int, int]:
@@ -398,6 +401,9 @@ class PanelApp(Adw.Application):
             self.models = []
         GLib.idle_add(self._fill_models, keep)          # the list lands on the main loop, never mid-build
 
+    def _load_models_async(self, keep: str | None = None) -> None:
+        self._thread(lambda: self._load_models(keep))
+
     def _fill_models(self, keep) -> bool:
         names = [str(m["name"]) for m in self.models]
         self.model_sel.set_model(Gtk.StringList.new(names))
@@ -423,7 +429,6 @@ class PanelApp(Adw.Application):
             return
         self._forget_sensitive()
         self._apply_config(json.loads(json.dumps(self.models[i]["config"])))
-        self._model_changed()                      # the overview's name and chips read the newly selected pack
 
     def _register_model(self, _btn) -> None:
         name = self.reg_entry.get_text().strip()
@@ -432,12 +437,19 @@ class PanelApp(Adw.Application):
             return self._say("err", "a registered model needs a name")
         if errors:
             return self._say("err", "\n".join(errors))
+        self._thread(lambda: self._register_model_work(name, cfg))
+
+    def _register_model_work(self, name, cfg):
         try:
             self.api.register_model(name, cfg)
         except ApiError as e:
-            return self._say("err", str(e))
+            GLib.idle_add(self._say, "err", str(e))
+            return
+        GLib.idle_add(self._register_model_done, name)
+
+    def _register_model_done(self, name):
         self.reg_entry.set_text("")
-        self._load_models(keep=name)
+        self._load_models_async(keep=name)
         self._say("ok", f"registered {name}")
 
     def _forget_model(self, _btn) -> None:
@@ -456,16 +468,22 @@ class PanelApp(Adw.Application):
 
         def answered(d, r):
             d.destroy()
-            if r != "forget":
-                return
-            try:
-                self.api.forget_model(name)
-            except ApiError as e:
-                return self._say("err", str(e))
-            self._load_models()
-            self._say("ok", f"forgot {name}")
+            if r == "forget":
+                self._thread(lambda: self._forget_model_work(name))
         dlg.connect("response", answered)
         dlg.present()
+
+    def _forget_model_work(self, name):
+        try:
+            self.api.forget_model(name)
+        except ApiError as e:
+            GLib.idle_add(self._say, "err", str(e))
+            return
+        GLib.idle_add(self._forget_model_done, name)
+
+    def _forget_model_done(self, name):
+        self._load_models_async()
+        self._say("ok", f"forgot {name}")
 
     def _card(self, *children) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -766,7 +784,12 @@ class PanelApp(Adw.Application):
         else:
             ctl.set_text(value)
 
+    def _cancel_profile_load(self):
+        self._profile_generation += 1
+        self._profile_request = ""
+
     def _apply_config(self, cfg):
+        self._cancel_profile_load()
         self.base = cfg
         for f in self.fields:
             self._set_widget_value(f, forms.read_value(cfg, f))
@@ -775,6 +798,7 @@ class PanelApp(Adw.Application):
         self._refresh_warnings()
         self._update_summary()
         self._update_notes()
+        self._model_changed()                     # every config replacement refreshes or clears pack metadata
 
     def _apply_placeholders(self):
         ph = forms.placeholders(self.fields, self.model_info)
@@ -848,36 +872,52 @@ class PanelApp(Adw.Application):
         self.note_lab.set_text(text)
 
     def _field_changed(self, _ctl=None):
+        self._cancel_profile_load()
         self._refresh_warnings()
         self._update_summary()
         self._update_notes()
 
     def _model_changed(self, _ctl=None):
+        self._model_info_generation += 1
         if self._model_timer:
             GLib.source_remove(self._model_timer)
+        self.model_info = None                       # a new path must not wear the old pack's metadata
+        if self.widgets:
+            self._apply_placeholders()
+            self._refresh_warnings()
+            self._update_summary()
         self._model_timer = GLib.timeout_add(400, self._fetch_model_info)
 
     def _fetch_model_info(self):
         self._model_timer = None
         path = self.widgets["model"].get_text().strip()
+        generation = self._model_info_generation
         if not path:
             self.model_info = None
             self._apply_placeholders()
             self._refresh_warnings()
             self._update_summary()                 # a cleared path clears the overview's name and chips too
             return False
-        self._thread(lambda: self._model_info_work(path))
+        self._thread(lambda: self._model_info_work(path, generation))
         return False
 
-    def _model_info_work(self, path):
+    def _model_info_work(self, path, generation):
         try:
             info = self.api.model_info(path)
         except ApiError as e:
             info = {"error": str(e)}
-        GLib.idle_add(self._model_info_done, info)
+        GLib.idle_add(self._model_info_done, info, path, generation)
 
-    def _model_info_done(self, info):
-        self.model_info = info
+    def _model_info_done(self, info, path=None, generation=None):
+        current = self.widgets["model"].get_text().strip() if self.widgets else ""
+        if generation is not None and generation != self._model_info_generation:
+            return False
+        if path is not None and path != current:
+            return False
+        if not current:
+            self.model_info = None
+        else:
+            self.model_info = info
         self._apply_placeholders()
         self._refresh_warnings()
         self._update_summary()                     # the overview's chips and name read the pack's own words
@@ -921,29 +961,39 @@ class PanelApp(Adw.Application):
         if self.rebuilding_profiles:
             return
         name = self._profile_name(combo.get_active())
+        self._cancel_profile_load()
+        generation = self._profile_generation
+        self._profile_request = name
         self.del_btn.set_sensitive(bool(name))
         if not name:
             self.saved_json = None
             self._apply_config(self.defaults if self.defaults else {"version": 2, "models": [{}]})
             self.name_entry.set_text("")
             return
-        self._thread(lambda: self._load_profile(name))
+        self._thread(lambda: self._load_profile(name, generation))
 
-    def _load_profile(self, name):
+    def _load_profile(self, name, generation):
         try:
             cfg = self.api.load_profile(name)
         except ApiError as e:
-            GLib.idle_add(self._say, "err", str(e))
+            GLib.idle_add(self._profile_load_error, name, generation, str(e))
             return
-        GLib.idle_add(self._profile_loaded, name, cfg)
+        GLib.idle_add(self._profile_loaded, name, cfg, generation)
 
-    def _profile_loaded(self, name, cfg):
+    def _profile_load_error(self, name, generation, message):
+        if generation == self._profile_generation and self._profile_request == name:
+            self._say("err", message)
+
+    def _profile_loaded(self, name, cfg, generation=None):
+        if generation is not None and (generation != self._profile_generation
+                                       or self._profile_request != name):
+            return False
         self.name_entry.set_text(name)
         self._apply_config(cfg)
-        self._model_changed()                     # the model card, chips and warnings read the loaded pack
         self.saved_json = self._canonical_json(cfg)
         self._update_notes()
         self._say("ok", f"profile {name} loaded")
+        return False
 
     def _canonical_json(self, cfg) -> str:
         """What the form's rebuild of `cfg` says, as one string: a file that keeps a form key somewhere else,
@@ -1004,10 +1054,16 @@ class PanelApp(Adw.Application):
         self._refresh_profiles(select="")
 
     def _refresh_profiles(self, select: str | None = None):
+        self._thread(lambda: self._refresh_profiles_work(select))
+
+    def _refresh_profiles_work(self, select: str | None = None):
         try:
             profiles = self.api.profiles()
         except ApiError:
             return
+        GLib.idle_add(self._fill_profiles, profiles, select)
+
+    def _fill_profiles(self, profiles, select: str | None = None):
         keep = self._profile_name(self.prof_combo.get_active())
         labels, names = forms.profile_rows(profiles)
         self.profile_names = names
@@ -1046,7 +1102,6 @@ class PanelApp(Adw.Application):
         self.rebuilding_profiles = False
         self.del_btn.set_sensitive(False)
         self.name_entry.set_text(safe)
-        self._model_changed()
         self._update_notes()
         self._say("ok", "; ".join(r.get("notes") or ["the config loaded"]))
 
@@ -1199,7 +1254,6 @@ class PanelApp(Adw.Application):
         self._apply_config(self.defaults if self.defaults else {"version": 2, "models": [{}]})
         self.saved_json = None
         self._refresh_profiles(select="")
-        self._model_changed()                     # the overview's model card reads the pack the way a typed path does
         if defaults_error:
             self._say("warn", f"the defaults file could not be read: {defaults_error}; the form opens empty")
         self._poll_tick()
@@ -1220,11 +1274,11 @@ class PanelApp(Adw.Application):
             return
         lines = []
         try:
-            r = self.api.logs(self.log_cursor)       # always: the overview's activity card reads them
+            r = self.api.logs(None if self.log_cursor == 0 else self.log_cursor)  # the overview reads them too
             lines = r.get("lines", [])
             # the cursor moves here, before the next poll may start: a poll whose lines are still on their way
             # to the view cannot fetch them a second time and append them twice
-            self.log_cursor = max(self.log_cursor, int(r.get("last") or 0))
+            self.log_cursor = max(0, int(r.get("last") or 0))
         except ApiError:
             pass
         self.polling = False

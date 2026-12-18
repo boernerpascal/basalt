@@ -77,6 +77,8 @@ function makeCtx(fetchStub) {
       getSaved: () => savedJson,
       setState: (s) => { state = s; },
       buildConfig, stableJson, applyConfig, loadProfile, updateNotes, pollLogs, readValue, onFieldChange,
+      fetchModelInfo, getModelInfo: () => modelInfo, invalidateProfileLoad, movePanel,
+      getLogCursor: () => logCursor,
     };`, sandbox, { filename: "controller.js" });
   return sandbox;
 }
@@ -126,6 +128,45 @@ const FIELDS = [
   assert.equal(cfg.models[0].model, "/m.basalt");
 }
 
+/* invalid form values are errors, not silent type conversions or deleted settings */
+{
+  const ctx = makeCtx(async () => { throw new Error("unused"); });
+  const t = ctx.__t;
+  const fields = [
+    FIELDS.find((f) => f.key === "max-context"),
+    { key: "temperature", where: "entry", type: "float", group: "sample", label: "Temperature" },
+    { key: "resident-experts", where: "engine", type: "tri", group: "mem", label: "Resident experts",
+      options: [["", "default"], ["true", "on"], ["false", "off"]] },
+  ];
+  t.setFields(fields);
+  const dom = standUpForm(ctx, fields);
+  t.setBase({ version: 2, models: [{ temperature: 0.2 }],
+              engine: { "max-context": 512, "resident-experts": "maybe" } });
+  dom.getElementById("f-max-context").value = "0x10";
+  dom.getElementById("f-temperature").value = "nan";
+  dom.getElementById("f-resident-experts").value = "maybe";
+  let built = t.buildConfig();
+  assert.equal(built.errors.length, 3);
+  assert.equal(built.cfg.engine["max-context"], 512);
+  assert.equal(built.cfg.engine["resident-experts"], "maybe");
+  assert.equal(built.cfg.models[0].temperature, 0.2);
+  dom.getElementById("f-max-context").value = "1e3";
+  dom.getElementById("f-temperature").value = "0x10";
+  dom.getElementById("f-resident-experts").value = "true";
+  built = t.buildConfig();
+  assert.equal(built.cfg.engine["max-context"], 512);
+  assert.equal(built.cfg.models[0].temperature, 0.2);
+  assert.equal(built.errors.length, 2);
+  dom.getElementById("f-max-context").value = "16";
+  dom.getElementById("f-temperature").value = "1e3";
+  dom.getElementById("f-resident-experts").value = "false";
+  built = t.buildConfig();
+  assert.equal(built.errors.length, 0);
+  assert.equal(built.cfg.engine["max-context"], 16);
+  assert.equal(built.cfg.models[0].temperature, 1000);
+  assert.equal(built.cfg.engine["resident-experts"], false);
+}
+
 /* stableJson: key order is not meaning */
 {
   const ctx = makeCtx(async () => { throw new Error("unused"); });
@@ -135,9 +176,9 @@ const FIELDS = [
 }
 
 /* stand the form's inputs up for a block of tests */
-function standUpForm(ctx) {
+function standUpForm(ctx, fields = FIELDS) {
   const dom = ctx.document;
-  for (const f of FIELDS) {
+  for (const f of fields) {
     const input = dom.createElement(f.type === "select" ? "select" : "input");
     input.id = "f-" + f.key;
     const hint = dom.createElement("div");
@@ -271,3 +312,86 @@ function standUpForm(ctx) {
     console.log("controller page logic ok");
   });
 }).catch((e) => { console.error(e); process.exit(1); });
+
+/* model-info answers from an old path cannot repaint a newer path */
+(async () => {
+  const reply = (obj) => ({ ok: true, json: async () => obj });
+  let oldAnswer, newAnswer;
+  const ctx = makeCtx((url) => new Promise((resolve) => {
+    if (url.includes("old")) oldAnswer = () => resolve(reply({ name: "old pack" }));
+    else if (url.includes("new")) newAnswer = () => resolve(reply({ name: "new pack" }));
+    else throw new Error("unexpected " + url);
+  }));
+  const t = ctx.__t;
+  t.setFields(FIELDS);
+  const dom = standUpForm(ctx);
+  const model = dom.getElementById("f-model");
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  model.value = "/old";
+  t.fetchModelInfo();
+  await sleep(380);
+  assert.ok(oldAnswer, "the first debounced request started");
+  model.value = "/new";
+  t.fetchModelInfo();
+  await sleep(380);
+  assert.ok(newAnswer, "the second debounced request started");
+  oldAnswer();
+  await sleep(10);
+  assert.equal(t.getModelInfo(), null, "the old answer is ignored while the new one is pending");
+  newAnswer();
+  await sleep(10);
+  assert.equal(t.getModelInfo().name, "new pack");
+})().catch((e) => { console.error(e); process.exit(1); });
+
+/* an edit invalidates a profile answer before it can replace the edited form */
+(async () => {
+  let answer;
+  const ctx = makeCtx((url) => new Promise((resolve) => {
+    if (!url.startsWith("/api/profile?")) throw new Error("unexpected " + url);
+    answer = () => resolve({ ok: true, json: async () => ({ config: { version: 2, models: [{ model: "/old" }] } }) });
+  }));
+  const t = ctx.__t;
+  t.setFields(FIELDS);
+  const dom = standUpForm(ctx);
+  const model = dom.getElementById("f-model");
+  model.value = "/edited";
+  const loading = t.loadProfile("old");
+  assert.ok(answer, "the profile request started");
+  t.invalidateProfileLoad();
+  answer();
+  await loading;
+  assert.equal(model.value, "/edited", "the stale profile did not replace the edit");
+})().catch((e) => { console.error(e); process.exit(1); });
+
+/* moving the panel always re-renders the action buttons, including an API error */
+(async () => {
+  const ctx = makeCtx(async () => ({ ok: false, status: 500, json: async () => ({ error: "no" }) }));
+  const dom = ctx.document;
+  for (const id of ["panel-port", "start", "stop", "start-t", "out-sum", "msg"]) {
+    const e = dom.createElement("div");
+    e.id = id;
+  }
+  dom.querySelector("#panel-port").value = "8081";
+  await ctx.__t.movePanel();
+  assert.equal(dom.querySelector("#start").disabled, false, "start is usable after the failed move");
+  assert.equal(dom.querySelector("#stop").disabled, true);
+})().catch((e) => { console.error(e); process.exit(1); });
+
+/* a restarted log instance's zero cursor is not hidden by the old cursor */
+(async () => {
+  const urls = [];
+  let call = 0;
+  const ctx = makeCtx(async (url) => {
+    urls.push(url);
+    call += 1;
+    if (call === 1) return { ok: true, json: async () => ({
+      lines: [{ t: 1, src: "server", msg: "before restart", lvl: "info" }], last: 10 }) };
+    return { ok: true, json: async () => ({ lines: [], last: 0 }) };
+  });
+  await ctx.__t.pollLogs();
+  assert.equal(ctx.__t.getLogCursor(), 10);
+  await ctx.__t.pollLogs();
+  assert.equal(ctx.__t.getLogCursor(), 0);
+  await ctx.__t.pollLogs();
+  assert.equal(urls[2], "/api/logs?limit=300", "a zero cursor requests the initial tail again");
+})().catch((e) => { console.error(e); process.exit(1); });

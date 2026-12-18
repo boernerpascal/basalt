@@ -66,8 +66,9 @@ class Api:
     def load_profile(self, name: str):
         return self.get(f"/api/profile?name={urllib.parse.quote(name)}")["config"]
 
-    def logs(self, after: int = 0, limit: int = 300):
-        return self.get(f"/api/logs?after={after}&limit={limit}")
+    def logs(self, after: int | None = None, limit: int = 300):
+        query = f"limit={limit}" if after is None else f"after={after}&limit={limit}"
+        return self.get(f"/api/logs?{query}")
 
     def model_info(self, path: str):
         return self.get(f"/api/model-info?path={urllib.parse.quote(path, safe='')}")

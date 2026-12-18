@@ -41,12 +41,32 @@ class LogBuffer:
                 self.lines.append({"id": self.last, "t": now, "src": src, "lvl": lvl,
                                    "msg": msg.removeprefix(SERVER_PREFIX)})
 
-    def since(self, after_id: int = 0, limit: int = 500) -> tuple[list[dict], int]:
-        """Return (the newest `limit` lines above `after_id`, oldest first; the newest id)."""
+    def since(self, after_id: int | None = None, limit: int = 500) -> tuple[list[dict], int]:
+        """Return ``(lines, cursor)`` for a log poll.
+
+        No cursor asks for the initial newest tail. An explicit cursor asks for the next page, oldest first,
+        and the cursor is the last line actually returned; advancing it to the ring's global newest id would
+        skip the lines between this page and that id.
+        """
         with self.lock:
-            fresh = [dict(x) for x in self.lines if x["id"] > after_id]
-            last = self.last
-        return (fresh[-limit:] if limit > 0 else []), last
+            fresh = [dict(x) for x in self.lines if after_id is None or x["id"] > after_id]
+            if limit <= 0:
+                lines = []
+            elif after_id is None:
+                lines = fresh[-limit:]
+            else:
+                lines = fresh[:limit]
+            if lines:
+                cursor = lines[-1]["id"]
+            elif limit <= 0 and fresh:
+                # A zero-length page has not consumed anything. Do not jump to the ring's newest id and
+                # skip the lines that a later, non-empty page would have returned.
+                cursor = after_id if after_id is not None else 0
+            else:
+                # No fresh lines can also mean the server restarted with lower ids; its cursor is the
+                # reset signal, just as it is for the streaming snapshot API.
+                cursor = self.last
+        return lines, cursor
 
     def snapshot(self, after: int | None, limit: int, instance: str | None = None) -> dict:
         """Stream cursor: page forward without skipping lines; detect restarts and ring overflow."""

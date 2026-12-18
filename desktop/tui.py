@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import queue
+from bisect import bisect_left
 import re
 import threading
 import time
@@ -245,24 +246,51 @@ def _cut(text: str, room: int) -> str:
 
 
 def _edit_window(text: str, index: int, room: int) -> tuple:
-    """(the words an edit of `room` cells shows, the caret's cell inside them). The character at
-    `index` stays inside the window and is kept at its last column when the text is longer than the
-    window, as an input's does; and the caret is counted in cells, so the character under it is the
-    one the caret stands on however wide it is."""
-    at = _cells(text[:index])
-    start = 0
-    if at > room - 1:
-        want = at - (room - 1)
-        used = 0
-        for i, ch in enumerate(text):
-            if used >= want:
-                start = i
+    """(the words an edit of `room` cells shows, the caret's cell inside them).
+
+    Choose the start in cell coordinates, not character coordinates. For a character under the caret,
+    its whole width must fit; for a caret at the end, the insertion cell must fit too. Combining marks
+    stay attached to their base rather than becoming a window's first visible character.
+    """
+    index = max(0, min(index, len(text)))
+    room = max(1, room)
+    offsets = [0]
+    for ch in text:
+        offsets.append(offsets[-1] + _cell_of(ch))
+    at = offsets[index]
+    zero_width = index < len(text) and _cell_of(text[index]) == 0
+    base = index - 1
+    if zero_width:
+        while base >= 0 and _cell_of(text[base]) == 0:
+            base -= 1
+    if index < len(text) and not zero_width:
+        width = _cell_of(text[index])
+        if width > room:
+            return "", 0
+        desired = at - (room - width)
+    else:
+        desired = at - (room - 1)
+    start = min(index, bisect_left(offsets, desired, 0, index + 1))
+    if zero_width and base >= 0:
+        start = min(start, base)
+    else:
+        while start < len(text) and _cell_of(text[start]) == 0:
+            start += 1
+    shown = _cut(text[start:], room)
+    caret = at - offsets[start]
+    if (index == len(text) or zero_width) and text and (not shown or caret >= room):
+        # A final wide character can make the exact insertion cell impossible to fit. Keep a visible
+        # tail when possible, and clamp only that otherwise-unrepresentable caret.
+        first = max(0, base) if zero_width else max(0, index - 1)
+        for candidate_start in range(first, -1, -1):
+            while candidate_start < len(text) and _cell_of(text[candidate_start]) == 0:
+                candidate_start += 1
+            candidate = _cut(text[candidate_start:], room)
+            actual = at - offsets[candidate_start]
+            if candidate and actual <= room:
+                start, shown, caret = candidate_start, candidate, min(actual, room - 1)
                 break
-            used += _cell_of(ch)
-        else:
-            start = len(text)
-    shown = text[start:]
-    return _cut(shown, room), _cells(shown[:max(0, index - start)])
+    return shown, min(caret, room - 1)
 
 
 def _int_or_none(text) -> int | None:
@@ -331,6 +359,9 @@ class Tui:
         self._pending: list[dict] = []
         self._info_path: str | None = None
         self._info_deadline = 0.0
+        self._info_generation = 0
+        self._profile_generation = 0
+        self._profile_request = ""
         self._content_h = 10
 
     # --- the plumbing ---------------------------------------------------------------
@@ -366,9 +397,15 @@ class Tui:
     def _say(self, kind: str, text: str) -> None:
         self.message = (kind, text)
 
+    def _cancel_profile_load(self) -> None:
+        """Invalidate a profile answer that could otherwise overwrite a newer form or selection."""
+        self._profile_generation += 1
+        self._profile_request = ""
+
     def _edit(self) -> None:
         """The form is the user's now: the opening's own pick must not land on top of it."""
         self._touched = True
+        self._cancel_profile_load()
 
     def shutdown(self) -> None:
         self._stop.set()
@@ -431,7 +468,7 @@ class Tui:
             return {"state": "offline"}, []
         lines: list = []
         try:
-            r = self.api.logs(self.log_cursor)
+            r = self.api.logs(None if self.log_cursor == 0 else self.log_cursor)
             if isinstance(r, dict):
                 got = r.get("lines")
                 # a line the terminal cannot read is one line lost, not a screen it can no longer draw
@@ -439,7 +476,7 @@ class Tui:
                          if isinstance(entry, dict)]
                 last = r.get("last")
                 if isinstance(last, int) and not isinstance(last, bool):
-                    self.log_cursor = max(self.log_cursor, last)
+                    self.log_cursor = max(0, last)
         except ApiError:
             pass
         return (st if isinstance(st, dict) else {"state": "offline"}), lines
@@ -580,6 +617,7 @@ class Tui:
 
     # --- the form -------------------------------------------------------------------
     def _apply_config(self, cfg) -> None:
+        self._cancel_profile_load()
         self.base = cfg
         for f in self.fields:
             self.values[f["key"]] = forms.read_value(cfg, f)
@@ -599,23 +637,28 @@ class Tui:
 
     def _schedule_info(self) -> None:
         """The model file's own words follow the typed path, once it rests."""
+        self._info_generation += 1
+        self.model_info = None                       # never leave the previous pack's words on the new path
         self._info_path = self.values.get("model", "").strip()
-        self._info_deadline = time.time() + INFO_DEBOUNCE_S
+        self._info_deadline = time.time() + INFO_DEBOUNCE_S if self._info_path else 0.0
 
     def _check_info(self) -> None:
         if not self._info_path or self._info_deadline == 0.0 or time.time() < self._info_deadline:
             return
         path, self._info_path, self._info_deadline = self._info_path, None, 0.0
-        self._spawn(lambda: self._info_work(path))
+        generation = self._info_generation
+        self._spawn(lambda: self._info_work(path, generation))
 
-    def _info_work(self, path: str) -> None:
+    def _info_work(self, path: str, generation: int) -> None:
         try:
             info = self.api.model_info(path)
         except ApiError as e:
             info = {"error": str(e)}
-        self._post(lambda: self._info_done(path, info))
+        self._post(lambda: self._info_done(path, info, generation))
 
-    def _info_done(self, path: str, info: dict) -> None:
+    def _info_done(self, path: str, info: dict, generation: int | None = None) -> None:
+        if generation is not None and generation != self._info_generation:
+            return
         if path != self.values.get("model", "").strip():
             return                                   # the path moved on while the panel answered
         self.model_info = info
@@ -885,6 +928,9 @@ class Tui:
         payload = items[i][1] if 0 <= i < len(items) else ""
         self.overlay = None
         name = str(payload or "")
+        self._cancel_profile_load()
+        generation = self._profile_generation
+        self._profile_request = name
         if not name:
             self.profile_sel = ""
             self.name_entry = ""
@@ -892,18 +938,25 @@ class Tui:
             self._apply_config(self.defaults if self.defaults else {"version": 2, "models": [{}]})
             self._say("ok", "new settings (not saved)")
             return
-        self._spawn(lambda: self._load_profile_work(name))
+        self._spawn(lambda: self._load_profile_work(name, generation))
 
-    def _load_profile_work(self, name: str) -> None:
+    def _load_profile_work(self, name: str, generation: int) -> None:
         try:
             cfg = self.api.load_profile(name)
         except ApiError as e:
             message = str(e)
-            self._post(lambda: self._say("err", message))
+            self._post(lambda: self._profile_load_error(name, generation, message))
             return
-        self._post(lambda: self._profile_loaded(name, cfg))
+        self._post(lambda: self._profile_loaded(name, cfg, generation))
 
-    def _profile_loaded(self, name: str, cfg) -> None:
+    def _profile_load_error(self, name: str, generation: int, message: str) -> None:
+        if generation == self._profile_generation and self._profile_request == name:
+            self._say("err", message)
+
+    def _profile_loaded(self, name: str, cfg, generation: int | None = None) -> None:
+        if generation is not None and (generation != self._profile_generation
+                                       or self._profile_request != name):
+            return
         if not isinstance(cfg, dict):
             # the panel answered with something that is not a config: say so rather than hand it to the form
             return self._say("err", f"profile {name} did not answer with a config")
@@ -1629,6 +1682,22 @@ class Tui:
         room = max(1, w - self.GUT - 3 - _cells(hint))
         tail = f"{MARKS['sep']} {more} more" if more > 0 else ""
         body = (self._words(text, room) or [""])[:max(1, take)]
+        if more > 0:
+            # Reserve the tail while folding, not by cutting the last visible row afterwards. Otherwise
+            # the row says how many whole rows are hidden but silently loses characters from the row shown.
+            # The omitted count grows as the tail gets wider, so this reaches a stable fold in a few steps.
+            omitted = more
+            for _ in range(32):
+                tail = f"{MARKS['sep']} {omitted} more"
+                narrow = max(1, room - _cells(tail) - 1)
+                folded = self._words(text, narrow) or [""]
+                new_omitted = max(0, len(folded) - max(1, take))
+                if new_omitted == omitted:
+                    break
+                omitted = new_omitted
+            body = folded[:max(1, take)]
+            omitted = max(0, len(folded) - len(body))
+            tail = f"{MARKS['sep']} {omitted} more" if omitted else ""
         out = []
         for i, line in enumerate(body):
             last = i == len(body) - 1
@@ -1993,12 +2062,36 @@ class Tui:
 
     @staticmethod
     def _words(text: str, room: int) -> list:
-        """Words folded to `room` cells: a sentence keeps every word it has and gains rows rather than
-        losing its ending."""
+        """Words folded to `room` cells without dropping an overlong word's ending.
+
+        Whitespace still separates ordinary words. A word wider than the row is split at character
+        boundaries, so a URL, path, or log token gains rows just like a sentence does.
+        """
+        room = max(1, room)
         lines: list = []
         line = ""
         for word in str(text).split():
-            if line and _cells(line) + 1 + _cells(word) > room:
+            if _cells(word) > room:
+                if line:
+                    lines.append(line)
+                    line = ""
+                chunks: list[str] = []
+                chunk = ""
+                used = 0
+                for ch in word:
+                    want = _cell_of(ch)
+                    if chunk and used + want > room:
+                        chunks.append(chunk)
+                        chunk, used = "", 0
+                    # A one-cell row cannot contain a wide character whole. Keep it as its own chunk rather
+                    # than looping forever; the normal layout's minimum room is much wider than this.
+                    chunk += ch
+                    used += want
+                if chunk:
+                    chunks.append(chunk)
+                lines.extend(chunks[:-1])
+                line = chunks[-1] if chunks else ""
+            elif line and _cells(line) + 1 + _cells(word) > room:
                 lines.append(line)
                 line = word
             else:
@@ -2156,9 +2249,19 @@ class Tui:
             # the question, folded to the box's own width: a confirmation that runs out of its box is
             # not one the reader can finish
             box_w = min(w - 4, 68)
-            body = [[(line, "text")] for line in self._folded(box_w - 2, str(ov["text"]), 0)]
+            question = self._folded(box_w - 2, str(ov["text"]), 0)
+            keys = self._fold_keys(box_w - 2, 2, [("y  yes", "accent"), ("n / Esc  no", "dim")])
+            # Keep the answer keys in the box. A long question gets a "more" row, rather than pushing
+            # the keys out through the generic body trimmer on a short screen.
+            rows = max(1, max(3, h - 4) - 2)
+            question_room = max(1, rows - len(keys) - 2)
+            if len(question) > question_room:
+                remaining = len(question) - question_room + 1
+                question = question[:max(0, question_room - 1)]
+                question.append(f"{MARKS['down']} {remaining} more")
+            body = [[(line, "text")] for line in question]
             body.append([("", "text")])
-            body += self._fold_keys(box_w - 2, 2, [("y  yes", "accent"), ("n / Esc  no", "dim")])
+            body += keys
             self._box(lines, w, h, body, box_w)
             return
         # the picker: the page's own dropdown, its rows and the keys that act on them
@@ -2350,23 +2453,30 @@ def _character(scr, first: int) -> str | None:
     character is what the form takes. A sequence cut short by a key of its own puts that key back, so
     nothing typed is ever eaten."""
     tail = 3 if first >= 0xF0 else 2 if first >= 0xE0 else 1
-    body: list = []
+    taken: list = []
+
+    def restore() -> None:
+        # ungetch is a stack: restore the bytes in their original order, including a key that interrupted
+        # the sequence and any continuation bytes already consumed.
+        for byte in reversed(taken):
+            _push_back(scr, byte)
+
     scr.timeout(READ_AHEAD_MS)
     try:
         for _ in range(tail):
             byte = scr.getch()
             if not 0x80 <= byte < 0xC0:                 # -1 on a timeout, or a key of its own
                 if byte >= 0:
-                    _push_back(scr, byte)
+                    taken.append(byte)
+                restore()
                 return None
-            body.append(byte)
+            taken.append(byte)
     finally:
         scr.timeout(200)
     try:
-        return bytes([first, *body]).decode("utf-8")
+        return bytes([first, *taken]).decode("utf-8")
     except UnicodeDecodeError:
-        for byte in reversed(body):                     # not a character after all: back to the screen
-            _push_back(scr, byte)
+        restore()                                       # not a character after all: back to the screen
         return None
 
 
@@ -2426,13 +2536,16 @@ def _draw(scr, tui: Tui, attrs: dict) -> None:
             room = w - x
             if room <= 0:
                 break
-            chunk = text[:room]
+            chunk = _cut(text, room)
             if chunk:
                 try:
                     scr.addstr(y, x, chunk, attrs.get(style, 0))
                 except curses.error:
                     pass
-            x += len(chunk)
+                x += _cells(chunk)
+            elif text:
+                # Do not draw a later segment over the cell where an unrenderable wide character belongs.
+                break
     # the cursor belongs to the open edit, and nowhere else
     at = tui.input_cursor(w, h)
     try:

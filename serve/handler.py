@@ -1001,7 +1001,7 @@ def make_handler(target: Service | Router):
             return True
 
         def _logs(self):
-            """GET /api/logs?after=<id>&limit=<n>: the newest lines after that id, and the newest id."""
+            """GET /api/logs?after=<id>&limit=<n>: a cursor page, or the newest tail without a cursor."""
             query = parse_qs(urlsplit(self.path).query)
 
             def number(name, default):
@@ -1012,7 +1012,7 @@ def make_handler(target: Service | Router):
             after = number("after", None) if "after" in query else None
             limit = min(number("limit", LOG_FIRST_LINES), LOG_MAX_LINES) if after is None else \
                 min(number("limit", LOG_MAX_LINES), LOG_MAX_LINES)
-            lines, last = shared.logs.since(after or 0, limit)
+            lines, last = shared.logs.since(after, limit)
             self._json(200, {"lines": lines, "last": last})
 
         def _sse(self):

@@ -854,6 +854,9 @@ class Controller:
             return None, ""
         try:
             cfg = read_json_file(path)
+            # Use the same structural and option checks as a profile load. File presence is a start-time
+            # check: a missing pack still has to be editable in the form.
+            load_config_file(str(path), config_parser())
         except ValueError as e:
             return None, str(e)
         resolve_paths(cfg, self.data_dir)
@@ -1163,7 +1166,7 @@ def make_handler(ctrl: Controller):
                 if path == "/api/logs":
                     q = _query(query)
                     try:
-                        after = int(q.get("after", ["0"])[0] or 0)
+                        after = int(q["after"][0]) if "after" in q else None
                         limit = min(500, max(0, int(q.get("limit", ["200"])[0] or 200)))
                     except (ValueError, TypeError):
                         return self._json(400, {"error": {"message": "after and limit are whole numbers"}})

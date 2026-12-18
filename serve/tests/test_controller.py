@@ -881,6 +881,19 @@ class HttpGuards(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(body["config"]["models"][0]["model"], str(profiles / "m.basalt"))
 
+    def test_malformed_defaults_are_refused_not_repaired(self):
+        defaults = self.dir / "data" / "defaults.json"
+        for cfg in (
+                {"version": 2, "models": {"not": "a list"}},
+                {"version": 2, "models": [{"model": str(self.model)}],
+                 "server": {"port": 8080, "api-key": "s3cret"}},
+                {"version": 2, "models": [{"model": str(self.model)}], "engine": ["not", "an", "object"]}):
+            defaults.write_text(json.dumps(cfg))
+            code, body, _ = self.panel.request("GET", "/api/defaults")
+            self.assertEqual(code, 200)
+            self.assertIsNone(body["config"])
+            self.assertTrue(body["error"])
+
     def test_a_malformed_profile_is_refused_not_repaired(self):
         """A profile whose shape Basalt would refuse is refused at load, never handed to the form to be
         silently repaired and written back changed (bugs.md #5)."""

@@ -137,7 +137,20 @@ void PromptPath::use(int s) {
     w_->io = pass_io_[(size_t) s];
 }
 
+// A begin that found no room: what it borrowed back to the tier (the decode tables rewritten), `why` in err, false.
+bool PromptPath::give_back_room(cudaStream_t st, std::string& err, std::string why) {
+    short_ = true;
+    core::ExpertTier* tier = m_.tier();
+    std::string back;
+    tier->reclaim(back, true);
+    tier->grow();
+    m_.experts()->prompt_begin(st, back);
+    err = std::move(why);
+    return false;
+}
+
 bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
+    short_ = false;
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
@@ -185,11 +198,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         if (!lent) {
             basalt::log::warn("basalt mistral5", "prompt path: %llu MiB short after %d lends (%d experts a layer off the card)",
                               (unsigned long long) (short_b >> 20), round, most);
-            tier->reclaim(err, true);
-            tier->grow();
-            m_.experts()->prompt_begin(st, err);
-            err = "no room on the card for the prompt path (" + std::to_string(short_b >> 20) + " MiB short)";
-            return false;
+            return give_back_room(st, err, "no room on the card for the prompt path (" + std::to_string(short_b >> 20) + " MiB short)");
         }
         tier->settle();
         most = most_off();
@@ -223,7 +232,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
         }
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
-    if (!alloc_all(err)) return false;
+    if (!alloc_all(err)) return give_back_room(st, err, err);
     stage_n_ = most;
     if (most > 0) {
         const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
@@ -231,8 +240,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, std::string& err) {
             cudaGetLastError();
             staging_ = nullptr;
             free_all();
-            err = "no device memory for the prompt's staging of the experts off the card (" + std::to_string(bytes >> 20) + " MiB)";
-            return false;
+            return give_back_room(st, err, "no device memory for the prompt's staging of the experts off the card (" +
+                                              std::to_string(bytes >> 20) + " MiB)");
         }
     }
     pass_streams_.assign(1, w_->streams);

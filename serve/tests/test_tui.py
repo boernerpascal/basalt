@@ -14,6 +14,7 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -289,7 +290,8 @@ class MainPage(unittest.TestCase):
         self.t.models = [{"name": "a", "config": {}}, {"name": "b", "config": {}}, "not a model"]
         self.focus_row("model")
         act(self.t, "enter")
-        self.assertEqual([item[0] for item in self.t.overlay["items"]], ["a", "b", dtui.NEW_MODEL])
+        self.assertEqual([item[0] for item in self.t.overlay["items"]],
+                         ["a", "b", dtui.DETECT_FOLDER, dtui.NEW_MODEL])
         act(self.t, "esc")
 
     def test_picking_a_registered_model_loads_its_settings(self):
@@ -572,6 +574,67 @@ class ProfilesAndModels(unittest.TestCase):
         self.drain_all()
         self.assertEqual(self.t.model_sel, "")
         self.assertNotIn("gone", [m["name"] for m in self.t.models])
+
+
+class ModelRegistration(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        self.model = self.dir / "m.basalt"
+        self.model.write_bytes(b"\x00" * 16)
+        self.engine = self.dir / "engine"
+        self.engine.write_text("#!/bin/sh\n")
+        self.panel = Panel(self.dir)
+        self.addCleanup(self.panel.close)
+        self.t = sync_tui(self.panel)
+
+    def test_folder_detection_registers_a_pack_from_the_current_form(self):
+        folder = self.dir / "models"
+        folder.mkdir()
+        pack = folder / "new.basalt"
+        pack.write_bytes(b"\x00" * 16)
+        self.t.values["max-context"] = "123"
+        with mock.patch("serve.controller.model_info", return_value={"error": None, "name": "Detected Pack"}):
+            self.t._detect_folder_work(str(folder))
+            self.t.drain()
+        self.assertEqual(self.t.message[0], "ok")
+        self.assertEqual([m["name"] for m in self.t.models], ["Detected Pack"])
+        entry = self.t.models[0]["config"]["models"][0]
+        self.assertEqual(entry["model"], str(pack))
+        self.assertEqual(entry["alias"], "Detected Pack")
+        self.assertEqual(self.t.models[0]["config"]["engine"]["max-context"], 123)
+        self.assertNotIn("engine_bin", self.t.models[0])
+
+    def test_default_engine_and_per_model_engine_are_sent_and_saved(self):
+        self.t._default_engine_work(str(self.engine))
+        self.t.drain()
+        self.assertEqual(self.t.default_engine, str(self.engine))
+        self.assertEqual(self.panel.ctl.engine_info()["engine_bin"], str(self.engine))
+        self.t.values["model"] = str(self.model)
+        self.t._set_model_engine(str(self.engine))
+        with mock.patch.object(self.t.api, "start", return_value={"status": {}}) as start:
+            self.t._start_work({"version": 2, "models": [{"model": str(self.model)}]}, "test")
+        self.assertEqual(start.call_args.args[2], str(self.engine))
+        self.t._register_work("mine")
+        self.t.drain()
+        stored = next(m for m in self.t.models if m["name"] == "mine")
+        self.assertEqual(stored["engine_bin"], str(self.engine))
+        self.assertEqual(self.t.engine_override, str(self.engine))
+
+    def test_import_clears_a_stale_registered_model_and_engine(self):
+        self.t.model_sel = "old"
+        self.t.engine_override = str(self.engine)
+        source = self.dir / "imported.json"
+        source.write_text(json.dumps({"version": 2, "models": [{"model": str(self.model)}], "server": {}}))
+        self.t._show_page("settings")
+        act(self.t, "i")
+        for ch in str(source):
+            self.t.key(ch)
+        act(self.t, "enter")
+        self.t.drain()
+        self.assertEqual(self.t.model_sel, "")
+        self.assertIsNone(self.t.engine_override)
 
 
 class SettingsPage(unittest.TestCase):
@@ -1149,6 +1212,19 @@ class Holds(unittest.TestCase):
                               f"the picker lost its own keys at {w}x{h}")
             self.t.overlay = None
 
+    def test_a_picker_keeps_the_cursor_visible_and_only_offers_delete_where_it_works(self):
+        self.t.overlay = {"kind": "picker", "title": "models",
+                          "items": [(f"model-{n}", f"model-{n}") for n in range(60)], "cursor": 59,
+                          "on_pick": lambda i: None, "allow_delete": False}
+        shown = frame_text(self.t, 40, 12)
+        self.assertIn("model-59", shown)
+        self.assertIn("Esc cancels", shown)
+        self.assertNotIn("d deletes", shown)
+        self.t.overlay = {"kind": "picker", "title": "empty", "items": [], "cursor": 0,
+                          "on_pick": lambda i: None}
+        self.t.key("down")
+        self.assertEqual(self.t.overlay["cursor"], 0)
+
     def test_an_edit_asks_its_question_and_keeps_the_caret_on_its_character(self):
         for w, h in self.SIZES:
             self.t.input_mode = {"title": "export the config to (a .json path)",
@@ -1306,11 +1382,13 @@ class Holds(unittest.TestCase):
         self.t.overlay = None
         self.t.models = [{"name": "m"}, {"path": "/x"}]
         self.t._pick_model()
-        self.assertEqual([item[0] for item in self.t.overlay["items"]], ["m", dtui.NEW_MODEL])
+        self.assertEqual([item[0] for item in self.t.overlay["items"]],
+                         ["m", dtui.DETECT_FOLDER, dtui.NEW_MODEL])
         self.t.overlay = None
         self.t.models = [{"path": "/x"}]
         self.t._pick_model()
-        self.assertEqual([item[0] for item in self.t.overlay["items"]], [dtui.NEW_MODEL])
+        self.assertEqual([item[0] for item in self.t.overlay["items"]],
+                         [dtui.DETECT_FOLDER, dtui.NEW_MODEL])
 
     def test_a_profile_that_does_not_answer_with_a_config_is_said_aloud(self):
         self.t._profile_loaded("qwen", ["not", "a", "config"])

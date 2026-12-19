@@ -22,7 +22,7 @@ Keys (also on the help page, ?):
   s / x          start / stop the server, from any page
   PgUp / PgDn    move a page at a time    Esc          close, cancel, clear
   q              quit (the panel and its server stay on)     ?   this help
-  Settings page: p/S/d profiles, M/R/F registered models, i/o import/export, m the panel's port
+  Settings page: p/S/d profiles, M/R/F registered models, D detect folder, E/e engines, i/o import/export, m port
   Logs page:     Up/Down scroll; following resumes when the scrolling stops, f toggles
 
 Look: the page's own, in the terminal's terms. serve/web/app.css states Basalt's tokens and PALETTE below
@@ -75,6 +75,8 @@ SETTINGS_GROUPS = {"model": "Model & hardware", "sample": "Generation", "server"
 CONTEXT_LADDER = (16384, 32768, 65536, 131072, 262144, 524288, 1048576)
 PARALLEL_MAX = 64                  # Basalt's own bound on the request slots (RUNNING_MAX)
 NEW_MODEL = "Point at a model file..."
+DETECT_FOLDER = "Detect models in a folder..."
+DETECT_FOLDER_ACTION = object()             # a picker payload, not a model name
 PROFILE_NEW = "New settings (not saved)"
 # The keys each page's footer line carries, and what the screen keeps when it is too narrow for all of
 # them: the rank says what leaves first, and the page's own actions are what a narrow screen gives up.
@@ -82,8 +84,8 @@ PAGE_KEYS = {
     "main": [("Up/Down move", 6), ("Enter act", 6), ("Left/Right change", 5), ("s start", 5), ("x stop", 5),
              ("Tab pages", 4), ("? help", 4), ("q quit", 3)],
     "settings": [("Up/Down move", 6), ("Enter edit", 6), ("p/S/d profiles", 5), ("M/R/F models", 5),
-                 ("s start", 5), ("x stop", 5), ("Left/Right cycle", 4), ("i/o import/export", 3),
-                 ("m port", 3), ("? help", 4)],
+                 ("D detect", 4), ("E/e engines", 5), ("s start", 5), ("x stop", 5),
+                 ("Left/Right cycle", 4), ("i/o import/export", 3), ("m port", 3), ("? help", 4)],
     "logs": [("Up/Down scroll", 5), ("f follow", 5), ("s start", 4), ("x stop", 4), ("? help", 4)],
 }
 # The help page's own rows: the key, and what it does, in the order a reader looks for them.
@@ -99,6 +101,8 @@ HELP = [
     ("q", "quit (the panel and its server stay on)"),
     ("p / S / d", "Settings: profile pick, save as, delete"),
     ("M / R / F", "Settings: registered model pick, register, forget"),
+    ("D", "Settings: detect new packs in a folder"),
+    ("E / e", "Settings: default engine / this model's engine"),
     ("i / o", "Settings: import / export a config file"),
     ("m", "Settings: move the panel's port"),
     ("w", "the endpoint"),
@@ -326,6 +330,9 @@ class Tui:
         self.profiles: list[dict] = []
         self.models: list[dict] = []
         self.model_sel = ""                       # the registered model the form stands on; "" is none
+        self.engine_override: str | None = None   # None: registry/default; "": explicitly the default
+        self.default_engine = ""                  # the panel's fallback, not necessarily a running server's
+        self.default_engine_found = False
         self.reg_defaults: dict[str, str] = {}    # the context and the requests the opened config carries
         self.state: dict = {"state": "stopped"}
         self.data_dir = ""                        # the panel's data dir, from its first answer
@@ -443,6 +450,13 @@ class Tui:
             self.defaults_error = ""
         self.profiles = self._asked("the profiles", self.api.profiles, []) or []
         self.models = self._asked("the registered models", self.api.models, {}).get("models") or []
+        try:
+            engine = self._asked("the default engine", lambda: self.api.engine())
+        except ApiError:
+            engine = None
+        if isinstance(engine, dict):
+            self.default_engine = str(engine.get("engine_bin") or "")
+            self.default_engine_found = bool(engine.get("engine_bin_found"))
         self._apply_config(self.defaults if self.defaults else {"version": 2, "models": [{}]})
         self.saved_json = None
         if self.defaults_error:
@@ -533,6 +547,9 @@ class Tui:
             self.panel_port = cp
         if st.get("data_dir"):
             self.data_dir = str(st["data_dir"])
+        if "default_engine_bin" in st:
+            self.default_engine = str(st.get("default_engine_bin") or "")
+            self.default_engine_found = bool(st.get("default_engine_bin_found"))
         # the form opens once, on the panel's first real answer -- the placeholder and a panel that is
         # offline carry neither key, and a user who edits before the answer lands keeps their own form
         if not self._opened and ("controller_port" in st or "data_dir" in st):
@@ -561,6 +578,7 @@ class Tui:
                 if (path and isinstance(packed[0], dict)
                         and str(packed[0].get("model") or "") == path):
                     self.model_sel = str(m.get("name") or "")
+                    self.engine_override = str(m["engine_bin"]) if m.get("engine_bin") else None
                     self.reg_defaults = {}
                     self._capture_defaults(cfg)
                     break
@@ -619,6 +637,10 @@ class Tui:
     def _apply_config(self, cfg) -> None:
         self._cancel_profile_load()
         self.base = cfg
+        # A profile, import or running config is a new form, not an edit of the previously selected registry entry.
+        self.model_sel = ""
+        self.engine_override = None
+        self.reg_defaults = {}
         for f in self.fields:
             self.values[f["key"]] = forms.read_value(cfg, f)
         self._schedule_info()
@@ -728,6 +750,7 @@ class Tui:
 
     def _pick_model(self) -> None:
         items = [(name, name) for name in self._registered_names()]
+        items.append((DETECT_FOLDER, DETECT_FOLDER_ACTION))
         items.append((NEW_MODEL, None))
         self._picker("registered models", items, self._load_model_choice)
 
@@ -738,6 +761,8 @@ class Tui:
             return
         payload = items[i][1]
         self.overlay = None
+        if payload is DETECT_FOLDER_ACTION:
+            return self._detect_folder()
         if payload is None:
             return self._point_at_model()
         self._load_model_config(str(payload))
@@ -751,6 +776,7 @@ class Tui:
             return self._say("err", f"the registered model {name} has no settings to load")
         self._apply_config(json.loads(json.dumps(cfg)))
         self.model_sel = name
+        self.engine_override = str(m["engine_bin"]) if m.get("engine_bin") else None
         self._capture_defaults(cfg)
         self._schedule_info()
         if remember:
@@ -777,11 +803,88 @@ class Tui:
             return self._say("err", "name the model file to point at")
         self.values["model"] = path
         self.model_sel = ""
+        self.engine_override = None
         self.reg_defaults = {}
         self._edit()
         self._schedule_info()
         self._say("ok", f"{forms.basename(path)}: not registered -- M picks it again, and the Settings "
                         "page's R stores it under a name")
+
+    def _detect_folder(self) -> None:
+        self._prompt("folder to scan for .basalt models", "",
+                     lambda t: self._spawn(lambda: self._detect_folder_work(t)))
+
+    def _detect_folder_work(self, folder: str) -> None:
+        folder = folder.strip()
+        if not folder:
+            self._post(lambda: self._say("err", "name the folder to scan"))
+            return
+        cfg, errors = self._build()
+        if errors:
+            self._post(lambda: self._say("err", "; ".join(errors)))
+            return
+        try:
+            result = self.api.detect_models(folder, cfg)
+        except ApiError as e:
+            message = "; ".join(e.errors)
+            self._post(lambda: self._say("err", message))
+            return
+        self._post(lambda: self._detect_folder_done(result))
+
+    def _detect_folder_done(self, result) -> None:
+        if not isinstance(result, dict):
+            return self._say("err", "the panel did not answer with a model detection result")
+        models = result.get("models")
+        if isinstance(models, list):
+            self.models = models
+        registered = result.get("registered") or []
+        skipped = result.get("skipped") or []
+        errors = result.get("errors") or []
+        message = f"detected {len(registered)} new model(s)"
+        if skipped:
+            message += f"; kept {len(skipped)} existing registration(s)"
+        if errors:
+            self._say("warn", message + "; " + "; ".join(str(e) for e in errors))
+        elif not registered and not skipped:
+            self._say("warn", "no .basalt models found in that folder")
+        else:
+            self._say("ok", message + "; M picks one, R saves its defaults")
+
+    def _choose_default_engine(self) -> None:
+        current = self.default_engine or str(self.state.get("default_engine_bin") or "")
+        self._prompt("default Basalt engine (empty: built-in)", current,
+                     lambda t: self._spawn(lambda: self._default_engine_work(t)))
+
+    def _default_engine_work(self, raw: str) -> None:
+        try:
+            result = self.api.set_engine(raw.strip())
+        except ApiError as e:
+            message = "; ".join(e.errors)
+            self._post(lambda: self._say("err", message))
+            return
+        self._post(lambda: self._default_engine_done(result))
+
+    def _default_engine_done(self, result) -> None:
+        if not isinstance(result, dict) or not isinstance(result.get("engine_bin"), str):
+            return self._say("err", "the panel did not answer with the default engine")
+        self.default_engine = result["engine_bin"]
+        self.default_engine_found = bool(result.get("engine_bin_found"))
+        self.state["default_engine_bin"] = self.default_engine
+        self.state["default_engine_bin_found"] = self.default_engine_found
+        if self.state.get("state") not in RUNNING_STATES:
+            self.state["engine_bin"] = self.default_engine
+            self.state["engine_bin_found"] = self.default_engine_found
+        self._say("ok", f"default engine: {self.default_engine}" if self.default_engine
+                  else "default engine reset to the built-in path")
+
+    def _choose_model_engine(self) -> None:
+        current = self.engine_override or ""
+        self._prompt("model engine (empty: the default)", current, self._set_model_engine)
+
+    def _set_model_engine(self, raw: str) -> None:
+        self.engine_override = raw.strip()
+        self._edit()
+        self._say("ok", f"model engine: {self.engine_override or 'default'}; Start uses it and R saves it")
 
     def _register(self) -> None:
         self._prompt("register the current settings as", "",
@@ -797,7 +900,7 @@ class Tui:
             self._post(lambda: self._say("err", "; ".join(errors)))
             return
         try:
-            self.api.register_model(name, cfg)
+            result = self.api.register_model(name, cfg, self.engine_override)
         except ApiError as e:
             message = "; ".join(e.errors)
             self._post(lambda: self._say("err", message))
@@ -805,6 +908,9 @@ class Tui:
 
         def done():
             self.model_sel = name
+            entries = result.get("models") if isinstance(result, dict) else result
+            stored = next((m for m in (entries or []) if isinstance(m, dict) and m.get("name") == name), {})
+            self.engine_override = str(stored["engine_bin"]) if stored.get("engine_bin") else None
             self._capture_defaults(cfg)
             self._write_memory(name)
             self._spawn(self._load_models_work)
@@ -837,6 +943,7 @@ class Tui:
             self._spawn(self._load_models_work)
             if self.model_sel == name:
                 self.model_sel = ""
+                self.engine_override = None
                 self.reg_defaults = {}
             self._say("ok", f"forgot {name}")
         self._post(done)
@@ -1097,7 +1204,7 @@ class Tui:
 
     def _start_work(self, cfg, name: str) -> None:
         try:
-            r = self.api.start(cfg, name)
+            r = self.api.start(cfg, name, self.engine_override)
         except ApiError as e:
             message = "; ".join(e.errors)
             self._post(lambda: self._start_done(False, message))
@@ -1328,10 +1435,12 @@ class Tui:
                 return self._step_parallel(delta)
 
     def _settings_key(self, sym: str) -> None:
-        if sym in ("p", "S", "d", "M", "R", "F", "i", "o", "m"):
+        if sym in ("p", "S", "d", "M", "R", "F", "D", "E", "e", "i", "o", "m"):
             return {"p": self._pick_profile, "S": self._save, "d": self._delete_profile,
                     "M": self._pick_model, "R": self._register, "F": self._forget_model,
-                    "i": self._import, "o": self._export, "m": self._move_port}[sym]()
+                    "D": self._detect_folder, "E": self._choose_default_engine,
+                    "e": self._choose_model_engine, "i": self._import, "o": self._export,
+                    "m": self._move_port}[sym]()
         if sym in ("up", "down"):
             return self._move_focus(-1 if sym == "up" else 1)
         if sym not in ("enter", "left", "right"):
@@ -1370,6 +1479,9 @@ class Tui:
         self.values[f["key"]] = str(value)
         self._edit()
         if f["key"] == "model":
+            self.model_sel = ""
+            self.engine_override = None
+            self.reg_defaults = {}
             self._schedule_info()
 
     def _log_pause(self) -> None:
@@ -1437,15 +1549,15 @@ class Tui:
             items = ov["items"]
             if sym in ("esc", "q"):
                 self.overlay = None
-            elif sym == "up":
+            elif sym == "up" and items:
                 ov["cursor"] = max(0, ov["cursor"] - 1)
-            elif sym == "down":
+            elif sym == "down" and items:
                 ov["cursor"] = max(0, min(len(items) - 1, ov["cursor"] + 1))
             elif sym == "enter" and items:
                 ov["on_pick"](ov["cursor"])
-            elif sym == "pgdn":
+            elif sym == "pgdn" and items:
                 ov["cursor"] = min(len(items) - 1, ov["cursor"] + 10)
-            elif sym == "pgup":
+            elif sym == "pgup" and items:
                 ov["cursor"] = max(0, ov["cursor"] - 10)
             elif sym == "d" and ov.get("allow_delete") and items:
                 name = str(items[ov["cursor"]][1] or "") if 0 <= ov["cursor"] < len(items) else ""
@@ -1992,6 +2104,13 @@ class Tui:
             stop += len(page_fields)
         built.append(self._blank())
         built.append(self._section(w, "Registered models & profiles"))
+        default_engine = self.default_engine or str(self.state.get("default_engine_bin") or "")
+        built.append(self._row(w, self._indented(
+            f"default engine: {default_engine or 'built-in'}", "dim", 1)))
+        built.append(self._row(w, self._indented(
+            f"model engine: {self.engine_override or 'default'}", "dim", 1)))
+        built.append(self._row(w, self._indented(
+            " D detect folder   E default engine   e model engine", "dim", 1)))
         names = self._registered_names()
         if names:
             for name in names:
@@ -2002,7 +2121,7 @@ class Tui:
                 built.append(self._row(w, segs, fill=self.GUT + 2 + _cells(name) + self.FILL_ROOM
                                        if chosen else 0))
         else:
-            built.append(self._row(w, self._indented("none registered: the Settings page's R stores the "
+            built.append(self._row(w, self._indented("none registered: D detects a folder, or R stores the "
                                                      "current settings under a name", "dim", 1)))
         profile_names = [str(p["name"]) for p in self.profiles
                          if isinstance(p, dict) and str(p.get("name") or "")]
@@ -2010,8 +2129,9 @@ class Tui:
             ("profiles: " + f" {MARKS['sep']} ".join(profile_names)) if profile_names
             else "no profiles saved", "dim", 1)))
         built.append(self._row(w, self._indented(
-            f" {(' ' + MARKS['sep'] + ' ').join(('M pick', 'R register', 'F forget', 'p profile', 'S save',
-                                               'd delete', 'i import', 'o export'))} ", "dim", 1)))
+            f" {(' ' + MARKS['sep'] + ' ').join(('M pick', 'R register', 'F forget', 'D detect', 'E/e engines',
+                                               'p profile', 'S save', 'd delete', 'i import', 'o export'))} ",
+            "dim", 1)))
         return self._window(w, h, built)
 
     def _field_row(self, width: int, label_w: int, field: dict, warnings: dict, placeholders: dict,
@@ -2267,23 +2387,36 @@ class Tui:
         # the picker: the page's own dropdown, its rows and the keys that act on them
         items = ov["items"]
         inner = min(w - 6, 64)
-        keys = self._fold_keys(inner, 2, [("Enter picks", "accent"), ("d deletes", "dim"),
-                                          ("Esc cancels", "dim")])
+        key_items = [("Enter picks", "accent")]
+        if ov.get("allow_delete"):
+            key_items.append(("d deletes", "dim"))
+        key_items.append(("Esc cancels", "dim"))
+        keys = self._fold_keys(inner, 2, key_items)
         # the keys are what the picker is for, so they take their rows first and the list takes what is
         # left; on a short screen the count of what is out of sight is what gives up its row
         budget = h - 6                            # the box's two edges, and the margin it keeps above
         fixed = 3 + len(keys)                     # the title, the gap under it, the gap above the keys
         room = max(1, budget - fixed - 1)
-        shown = items[:room]
+        cursor = min(max(0, ov.get("cursor", 0)), max(0, len(items) - 1))
+        ov["cursor"] = cursor
+        start = max(0, min(cursor - room + 1, len(items) - room)) if len(items) > room else 0
+        shown = items[start:start + room]
         body = [[("  ", "text"), (str(ov["title"]), "head")], [("", "text")]]
-        for i, item in enumerate(shown):
+        for offset, item in enumerate(shown):
+            i = start + offset
             label = str(item[0]) if isinstance(item, tuple) else str(item)
-            focused = i == ov["cursor"]
+            focused = i == cursor
             segs = [(" ", "text"), (MARKS["bar"] if focused else " ", "focus" if focused else "text"),
                     (" ", "text"), (_cut(label, inner - 5), "sel::text" if focused else "text")]
             body.append(self._row(inner, segs, fill=inner - 1))
-        if len(items) > len(shown) and budget - fixed - len(shown) >= 1:
-            body.append([("  ", "text"), (f"{MARKS['down']} {len(items) - len(shown)} more", "dim")])
+        end = start + len(shown)
+        if (start or end < len(items)) and budget - fixed - len(shown) >= 1:
+            notes = []
+            if start:
+                notes.append(f"{MARKS['up']} {start} above")
+            if end < len(items):
+                notes.append(f"{MARKS['down']} {len(items) - end} more")
+            body.append([("  ", "text"), (f" {MARKS['sep']} ".join(notes), "dim")])
         body.append([("", "text")])
         body += keys
         self._box(lines, w, h, body, inner + 2)

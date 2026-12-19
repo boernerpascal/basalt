@@ -91,9 +91,10 @@ names the address to look for or start, as it does for the window.
 The screen is built around what a run needs. The Main page carries the three decisions and nothing else: which
 model, at what context, with how many requests in parallel -- each one a row that Left/Right changes and Enter
 lists or types -- and under them the server's Start and Stop, with the state below. The model row flips through
-the registered models and its list points at a model file that is not registered yet; the context steps through
-the sizes the docs name and types any token count; the parallel requests step within Basalt's own 1..64. Each
-row says the model's own default beside the value when it differs, so what the run script tuned stays visible.
+the registered models. Its list also offers **Detect models in a folder** and **Point at a model file**, so an
+explicit pack path remains available; the context steps through the sizes the docs name and types any token count;
+the parallel requests step within Basalt's own 1..64. Each row says the model's own default beside the value when
+it differs, so what the run script tuned stays visible.
 
 Defaults are preserved per model. Picking a registered model loads its stored config exactly -- the settings
 its dedicated run script uses. The terminal opens on the running server's own config when one runs, else on
@@ -101,13 +102,19 @@ the model it last opened on -- remembered in the data dir's `tui.json` -- else o
 else on the machine's `defaults.json`.
 
 Everything else lives on the Settings page: the rest of the form in its groups, the registry, the profiles,
-import and export, and the panel's port. The Logs page follows the server's output like a terminal: scrolling
-back pauses it, and it follows the newest line again a moment after the last scroll; f toggles following. `?` lists the keys; in short: Tab and 1-3 move between the pages, Up/Down
-move over the rows, Enter acts on the focused row, Left/Right flip the model, step the context and the
-parallel requests and cycle a select's options, s and x start and stop the server from any page, PgUp/PgDn
-move a page at a time, Esc closes, cancels or clears, and q quits. On the Settings page, p/S/d pick, save and
-delete a profile, M/R/F pick, register and forget a registered model, i/o import and export a config file, and
-m moves the panel's port.
+import and export, the engines and the panel's port. **D** detects packs in a folder, **E** chooses the default
+Basalt engine, and **e** chooses this model's engine. An empty model engine means the default. Start uses an explicit
+model engine immediately; **R** also saves it in the registered model. The Logs page follows the server's output like
+a terminal: scrolling back pauses it, and it follows the newest line again a moment after the last scroll; f toggles
+following. `?` lists the keys; in short: Tab and 1-3 move between the pages, Up/Down move over the rows, Enter acts on
+the focused row, Left/Right flip the model, step the context and the parallel requests and cycle a select's options,
+s and x start and stop the server from any page, PgUp/PgDn move a page at a time, Esc closes, cancels or clears, and q
+quits. On the Settings page, p/S/d pick, save and delete a profile, M/R/F pick, register and forget a registered model,
+i/o import and export a config file, and m moves the panel's port. Folder detection scans the named folder's immediate
+`.basalt` files, reads their headers, and registers new packs using the current form as their settings template.
+Existing pack paths are left untouched,
+including their settings and engine overrides. An unreadable pack is reported and skipped. New detections have no
+per-model engine override, so they use the default engine until **e** or **R** gives one.
 
 The look is the page's own, translated into a terminal. Basalt's tokens are the ones `serve/web/app.css` states,
 at the 256-colour entry nearest each; its hairlines stand in for its borders and boxes, its ember marks the
@@ -190,6 +197,12 @@ terminal, whatever name the start carries; the header's engine line shows the ru
 the model again from the form keeps the engine it had; `"engine_bin": ""` clears it. A model file whose
 architecture the panel's own server does not know still reads as a model file (name, architecture, size), with no
 verdict on its vision.
+
+The TUI's **E** control changes the panel's default engine and remembers it in `engine-bin.json`; an empty path
+restores the built-in `bin/basalt` path. The start precedence is an explicit per-run engine, then the registered
+pack's `engine_bin`, then this default. The same choice is available to API clients as `GET /api/engine` and
+`POST /api/engine` with `{"engine_bin": "..."}`. Folder detection is `POST /api/models/detect` with `path` and the
+current `config` template. It only scans the folder the user named and never copies a pack.
 
 ## Security
 

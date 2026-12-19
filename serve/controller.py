@@ -462,7 +462,14 @@ def model_info(path_str) -> dict:
         out["size"] = p.stat().st_size
         mf = ModelFile(str(p))
         meta = json.loads(mf.read("meta"))
-        arch = (meta.get("gguf_kv") or {}).get("general.architecture")
+        if not isinstance(meta, dict):
+            raise ValueError("the meta section is not a JSON object")
+        gguf = meta.get("gguf_kv")
+        if gguf is None:
+            gguf = {}
+        if not isinstance(gguf, dict):
+            raise ValueError("the meta section's gguf_kv is not a JSON object")
+        arch = gguf.get("general.architecture")
         try:
             dialect = dialect_for(arch)
         except ValueError:
@@ -473,7 +480,7 @@ def model_info(path_str) -> dict:
                    vision=None if dialect is None else {"projector": "vision/mmproj" in mf.sections,
                                                         "engine_only": dialect.in_engine_vision},
                    sampling=sampling_defaults(meta))
-    except (OSError, ValueError, KeyError, json.JSONDecodeError, struct.error) as e:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, json.JSONDecodeError, struct.error) as e:
         out["error"] = str(e) or f"cannot read {path_str}: {type(e).__name__}"
     return out
 
@@ -862,6 +869,23 @@ class Controller:
         resolve_paths(cfg, self.data_dir)
         return cfg, ""
 
+    def engine_info(self) -> dict:
+        """The panel's default engine, independently of the engine a running server happens to use."""
+        return {"engine_bin": self.engine_bin, "engine_bin_found": os.path.isfile(self.engine_bin)}
+
+    def set_engine_bin(self, value) -> dict:
+        """Choose the engine used when a model has no override of its own. Empty restores the built-in path."""
+        if not isinstance(value, str):
+            raise ValueError("engine_bin is a path to a Basalt binary, or \"\" for the built-in engine")
+        raw = value.strip()
+        path = os.path.abspath(os.path.expanduser(raw)) if raw else engine_bin_of(None)
+        if raw and not os.path.isfile(path):
+            raise ValueError(f"the engine binary is missing: {path}")
+        remember_engine_bin(self.data_dir, path)
+        self.engine_bin = path
+        self.managed.engine_bin = path
+        return self.engine_info()
+
     def state(self) -> dict:
         snap = self.managed.snapshot()
         host, port = snap["host"], snap["port"]
@@ -872,7 +896,9 @@ class Controller:
                 # the endpoint belongs to a server that is or is becoming up: after a stop or a failure it is
                 # gone, and a page must not keep offering it
                 "endpoint": f"http://{url_host(host)}:{port}/" if alive and port else None,
-                "engine_bin": engine, "engine_bin_found": os.path.exists(engine),
+                "engine_bin": engine, "engine_bin_found": os.path.isfile(engine),
+                "default_engine_bin": self.engine_bin,
+                "default_engine_bin_found": os.path.isfile(self.engine_bin),
                 "data_dir": str(self.data_dir), "controller_port": self.port,
                 "port_warning": self.port_warning}
 
@@ -961,13 +987,8 @@ class Controller:
         first = models[0] if isinstance(models, list) and models and isinstance(models[0], dict) else {}
         self.save_models([{"name": str(first.get("alias") or "default"), "config": cfg}])
 
-    def register_model(self, name: str, cfg, engine_bin: str | None = None) -> list[dict]:
-        """Register (or replace) `name` with `cfg`. `engine_bin` names the engine binary that runs this model's
-        pack: None keeps what the entry had (saving the form's settings again does not drop it), "" clears it
-        (the panel's own engine runs it)."""
-        name = str(name or "").strip()
-        if not name:
-            raise ValueError("a registered model needs a name")
+    def _prepare_registration(self, cfg, engine_bin: str | None):
+        """Validate one registry config and normalize its optional engine. The caller decides how to store it."""
         if engine_bin is not None and not isinstance(engine_bin, str):
             raise ValueError("engine_bin is a path to a Basalt binary, or \"\" for the panel's own")
         if isinstance(cfg, dict):
@@ -979,6 +1000,16 @@ class Controller:
             engine = os.path.abspath(os.path.expanduser(engine))
             if not os.path.isfile(engine):
                 errors.append(f"the engine binary is missing: {engine}")
+        return cfg, engine, errors
+
+    def register_model(self, name: str, cfg, engine_bin: str | None = None) -> list[dict]:
+        """Register (or replace) `name` with `cfg`. `engine_bin` names the engine binary that runs this model's
+        pack: None keeps what the entry had (saving the form's settings again does not drop it), "" clears it
+        (the panel's default engine runs it)."""
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("a registered model needs a name")
+        cfg, engine, errors = self._prepare_registration(cfg, engine_bin)
         if errors:
             raise ValueError("\n".join(errors))
         entries = self.load_models()
@@ -992,10 +1023,95 @@ class Controller:
         self.save_models(entries)
         return entries
 
-    def engine_for(self, cfg) -> str:
-        """The engine binary that runs `cfg`: the one a registered model names for the same pack file (its first
-        model entry's), else the panel's own. The pack, not the name, decides, so the page, the window and the
-        terminal all start a registered model on its engine whatever name they send."""
+    @staticmethod
+    def _detected_config(template: dict, path: Path, name: str) -> dict:
+        """One model's registry config from the form's template, with its own pack and unique alias."""
+        cfg = json.loads(json.dumps(template))
+        models = cfg.get("models")
+        first = models[0] if isinstance(models, list) and models and isinstance(models[0], dict) else {}
+        first = json.loads(json.dumps(first))
+        first["model"] = str(path)
+        first["alias"] = name
+        cfg["version"] = 2
+        # A registry entry runs one pack. Do not carry the other entries of a multi-model form into every new pack.
+        cfg["models"] = [first]
+        return cfg
+
+    def detect_models(self, folder, template: dict) -> dict:
+        """Register new `.basalt` packs directly inside `folder`, using `template` for their settings.
+
+        Existing packs are identified by path and left untouched, including their engine overrides. A pack with an
+        unreadable header is reported and skipped; a config the panel cannot validate aborts the scan before any
+        registry write. New entries deliberately have no engine override, so they follow the panel's default.
+        """
+        if not isinstance(folder, str) or not folder.strip():
+            raise ValueError("name the folder to scan for .basalt models")
+        if not isinstance(template, dict):
+            raise ValueError("send the current settings as a config template")
+        directory = Path(folder.strip()).expanduser()
+        if not directory.is_dir():
+            raise ValueError(f"not a folder: {directory}")
+        directory = directory.resolve()
+        entries = self.load_models()
+        existing_paths = {}
+        used_names = set()
+        for entry in entries:
+            used_names.add(entry["name"])
+            models = entry["config"].get("models")
+            first = models[0] if isinstance(models, list) and models and isinstance(models[0], dict) else {}
+            model = first.get("model")
+            if isinstance(model, str) and model:
+                existing_paths[os.path.realpath(os.path.expanduser(model))] = entry["name"]
+        candidates = []
+        skipped = []
+        errors = []
+        seen = set()
+        try:
+            files = sorted((p for p in directory.iterdir()
+                            if p.is_file() and p.suffix.lower() == ".basalt"),
+                           key=lambda p: p.name.lower())
+        except OSError as e:
+            raise ValueError(f"cannot scan {directory}: {e.strerror or e}") from None
+        for path in files:
+            real = os.path.realpath(str(path))
+            if real in seen:
+                continue
+            seen.add(real)
+            if real in existing_paths:
+                skipped.append(existing_paths[real])
+                continue
+            info = model_info(str(path))
+            if info.get("error"):
+                errors.append(f"{path}: {info['error']}")
+                continue
+            base_name = str(info.get("name") or path.stem).strip() or path.stem
+            name = base_name
+            number = 2
+            while name in used_names:
+                name = f"{base_name} ({number})"
+                number += 1
+            cfg = self._detected_config(template, path, name)
+            cfg, _engine, config_errors = self._prepare_registration(cfg, "")
+            if config_errors:
+                raise ValueError("\n".join(f"{path.name}: {error}" for error in config_errors))
+            used_names.add(name)
+            candidates.append({"name": name, "config": cfg})
+        if candidates:
+            entries.extend(candidates)
+            self.save_models(entries)
+        return {"folder": str(directory), "models": self.load_models(),
+                "registered": [entry["name"] for entry in candidates], "skipped": skipped, "errors": errors}
+
+    def engine_for(self, cfg, engine_bin: str | None = None) -> str:
+        """The engine binary that runs `cfg`: an explicit override, the one a registered model names for the same
+        pack file (its first model entry's), else the panel's default. The pack, not the name, decides, so every
+        client starts a registered model on its engine whatever name they send."""
+        if engine_bin is not None:
+            if not isinstance(engine_bin, str):
+                raise ValueError("engine_bin is a path to a Basalt binary, or \"\" for the panel's default")
+            if not engine_bin.strip():
+                return self.engine_bin
+            return os.path.abspath(os.path.expanduser(engine_bin.strip()))
         entries = cfg.get("models") if isinstance(cfg, dict) else None
         first = entries[0] if isinstance(entries, list) and entries and isinstance(entries[0], dict) else {}
         model = first.get("model")
@@ -1021,14 +1137,15 @@ class Controller:
         self.save_models(kept)
         return kept
 
-    def start(self, cfg, name: str, *, spawn_argv=None) -> None:
+    def start(self, cfg, name: str, *, spawn_argv=None, engine_bin: str | None = None) -> None:
         """Resolve the paths the form typed, validate, then start the managed server on the config. ValueError carries
-        the panel's messages (Basalt's own where they exist); RuntimeError the state's."""
+        the panel's messages (Basalt's own where they exist); RuntimeError the state's. `engine_bin` is an optional
+        per-run override; None uses the registry's pack override and then the panel's default."""
         if isinstance(cfg, dict):
             cfg = json.loads(json.dumps(cfg))          # take our own copy: the run config is written from it
             resolve_form_paths(cfg)                    # absolute paths, the rule Basalt will apply
         errors = validate_config(cfg, self.data_dir / "runs")
-        engine = self.engine_for(cfg) if not errors else self.engine_bin
+        engine = self.engine_for(cfg, engine_bin) if not errors else self.engine_bin
         if not errors:
             server = cfg.get("server") if isinstance(cfg.get("server"), dict) else {}
             host = str(server.get("host") or "127.0.0.1")
@@ -1042,11 +1159,14 @@ class Controller:
             elif not port_free(host if host not in ("0.0.0.0", "") else "", port):
                 errors.append(f"port {port} on {host} is already in use; it is not necessarily Basalt, and the "
                               "controller does not touch a process it did not start (change the port in the config)")
-            if not os.path.exists(engine) and spawn_argv is None:
-                errors.append(f"the engine binary is missing: {engine} (build Basalt first, or pass "
-                              "--engine-bin to the controller)" if engine == self.engine_bin else
-                              f"the engine binary is missing: {engine} (the registered model's own engine: "
-                              "build it, or register the model again with another)")
+            if not os.path.isfile(engine) and spawn_argv is None:
+                if isinstance(engine_bin, str) and engine_bin.strip():
+                    detail = "the model's selected engine: build it, or choose another"
+                elif engine == self.engine_bin:
+                    detail = "build Basalt first, or pass --engine-bin to the controller"
+                else:
+                    detail = "the registered model's own engine: build it, or register the model again with another"
+                errors.append(f"the engine binary is missing: {engine} ({detail})")
         if errors:
             raise ValueError("\n".join(errors))
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", name or "current")[:64] or "current"
@@ -1152,6 +1272,8 @@ def make_handler(ctrl: Controller):
                     return self._json(200, {"profiles": ctrl.profiles()})
                 if path == "/api/models":
                     return self._json(200, {"models": ctrl.load_models()})
+                if path == "/api/engine":
+                    return self._json(200, ctrl.engine_info())
                 if path == "/api/defaults":
                     cfg, error = ctrl.load_defaults()
                     return self._json(200, {"config": cfg, "error": error or None})
@@ -1210,16 +1332,28 @@ def make_handler(ctrl: Controller):
                     except ValueError as e:
                         return self._json(400, {"errors": [str(e)]})
                     return self._json(200, {"saved": str(path_saved)})
+                if path == "/api/models/detect":
+                    try:
+                        return self._json(200, ctrl.detect_models(req.get("path"), req.get("config")))
+                    except ValueError as e:
+                        return self._json(400, {"errors": [str(e)]})
                 if path == "/api/models":
                     try:
                         return self._json(200, {"models": ctrl.register_model(req.get("name"), req.get("config"),
                                                                               req.get("engine_bin"))})
                     except ValueError as e:
                         return self._json(400, {"errors": [str(e)]})
+                if path == "/api/engine":
+                    if "engine_bin" not in req:
+                        return self._json(400, {"errors": ["send {\"engine_bin\": \"path\"}"]})
+                    try:
+                        return self._json(200, ctrl.set_engine_bin(req.get("engine_bin")))
+                    except ValueError as e:
+                        return self._json(400, {"errors": [str(e)]})
                 if path == "/api/start":
                     cfg = req.get("config")
                     try:
-                        ctrl.start(cfg, str(req.get("name") or ""))
+                        ctrl.start(cfg, str(req.get("name") or ""), engine_bin=req.get("engine_bin"))
                     except ValueError as e:
                         return self._json(400, {"errors": str(e).split("\n")})
                     except RuntimeError as e:

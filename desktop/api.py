@@ -82,8 +82,20 @@ class Api:
     def models(self):
         return self.get("/api/models")
 
-    def register_model(self, name: str, config: dict):
-        return self.post("/api/models", {"name": name, "config": config})
+    def detect_models(self, folder: str, config: dict):
+        return self.post("/api/models/detect", {"path": folder, "config": config})
+
+    def engine(self):
+        return self.get("/api/engine")
+
+    def set_engine(self, engine_bin: str):
+        return self.post("/api/engine", {"engine_bin": engine_bin})
+
+    def register_model(self, name: str, config: dict, engine_bin: str | None = None):
+        body = {"name": name, "config": config}
+        if engine_bin is not None:
+            body["engine_bin"] = engine_bin
+        return self.post("/api/models", body)
 
     def forget_model(self, name: str):
         return self.delete(f"/api/models?name={urllib.parse.quote(name)}")
@@ -94,8 +106,11 @@ class Api:
     def export_config(self, path: str, config: dict, overwrite: bool = False):
         return self.post("/api/config/export", {"path": path, "config": config, "overwrite": overwrite})
 
-    def start(self, config: dict, name: str):
-        return self.post("/api/start", {"config": config, "name": name})
+    def start(self, config: dict, name: str, engine_bin: str | None = None):
+        body = {"config": config, "name": name}
+        if engine_bin is not None:
+            body["engine_bin"] = engine_bin
+        return self.post("/api/start", body)
 
     def stop(self):
         return self.post("/api/stop", {})

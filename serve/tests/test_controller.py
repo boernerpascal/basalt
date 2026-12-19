@@ -346,6 +346,24 @@ class Validation(unittest.TestCase):
         self.assertEqual(info["name"], "Mistral-5-Nano-Preview MXFP4")
         self.assertIsNone(info["vision"])
 
+    def test_malformed_model_metadata_is_an_error_not_a_server_crash(self):
+        class Pack:
+            sections = {"meta": None}
+            payload = b"[]"
+
+            def __init__(self, _path):
+                pass
+
+            def read(self, _name):
+                return self.payload
+
+        for payload in (b"[]", b'{"gguf_kv": []}'):
+            Pack.payload = payload
+            with mock.patch.object(ctl, "ModelFile", Pack):
+                info = ctl.model_info(self.model)
+            self.assertIsNotNone(info["error"])
+            self.assertIn("meta section", info["error"])
+
     def test_basalts_own_errors_come_back(self):
         def err(**entry):
             return ctl.validate_config(make_cfg(self.model, 8080, **entry), self.dir / "runs")
@@ -669,6 +687,86 @@ class Lifecycle(unittest.TestCase):
         lines, last = buf.since(0, 1000)
         self.assertLessEqual(len(lines), 50)
         self.assertEqual(last, 500)
+
+
+class ModelDetection(unittest.TestCase):
+    def test_folder_detection_preserves_existing_entries_and_uses_the_template(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            folder = root / "models"
+            folder.mkdir()
+            existing = folder / "existing.basalt"
+            new = folder / "new.basalt"
+            new2 = folder / "new2.basalt"
+            bad = folder / "bad.basalt"
+            for path in (existing, new, new2, bad):
+                path.write_bytes(b"\x00" * 16)
+            engine = root / "engine"
+            engine.write_text("#!/bin/sh\n")
+            c = ctl.Controller("127.0.0.1", free_port(), root / "data", "/nonexistent/basalt")
+            c.register_model("Existing", make_cfg(str(existing), 8081), engine_bin=str(engine))
+
+            def info(path):
+                if path == str(bad):
+                    return {"error": "bad header"}
+                return {"error": None, "name": "Detected Pack"}
+
+            template = make_cfg(str(existing), 8082, alias="template", **{"max-context": 123})
+            with mock.patch.object(ctl, "model_info", side_effect=info):
+                result = c.detect_models(str(folder), template)
+            self.assertEqual(result["registered"], ["Detected Pack", "Detected Pack (2)"])
+            self.assertEqual(result["skipped"], ["Existing"])
+            self.assertEqual(len(result["errors"]), 1)
+            models = {m["name"]: m for m in result["models"]}
+            self.assertEqual(models["Existing"]["engine_bin"], str(engine))
+            self.assertNotIn("engine_bin", models["Detected Pack"])
+            entry = models["Detected Pack"]["config"]["models"][0]
+            self.assertEqual(entry["model"], str(new))
+            self.assertEqual(entry["alias"], "Detected Pack")
+            self.assertEqual(entry["max-context"], 123)
+            self.assertEqual(models["Detected Pack (2)"]["config"]["models"][0]["alias"], "Detected Pack (2)")
+            # A second scan does not duplicate or overwrite the new entries.
+            with mock.patch.object(ctl, "model_info", side_effect=info):
+                again = c.detect_models(str(folder), template)
+            self.assertEqual(again["registered"], [])
+            self.assertEqual(set(again["skipped"]), {"Existing", "Detected Pack", "Detected Pack (2)"})
+            self.assertEqual(len(again["models"]), 3)
+
+    def test_a_bad_template_aborts_detection_before_writing(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            folder = root / "models"
+            folder.mkdir()
+            pack = folder / "new.basalt"
+            pack.write_bytes(b"\x00" * 16)
+            c = ctl.Controller("127.0.0.1", free_port(), root / "data", "/nonexistent/basalt")
+            with mock.patch.object(ctl, "model_info", return_value={"error": None, "name": "Pack"}):
+                with self.assertRaises(ValueError):
+                    c.detect_models(str(folder), make_cfg(str(pack), 8081, **{"max-running": 99}))
+            self.assertEqual(c.load_models(), [])
+
+    def test_default_engine_and_an_explicit_start_override(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            model = root / "m.basalt"
+            model.write_bytes(b"\x00" * 16)
+            default = root / "default-engine"
+            override = root / "model-engine"
+            default.write_text("#!/bin/sh\n")
+            override.write_text("#!/bin/sh\n")
+            c = ctl.Controller("127.0.0.1", free_port(), root / "data", "/nonexistent/basalt")
+            self.assertEqual(c.set_engine_bin(str(default))["engine_bin"], str(default))
+            self.assertEqual(json.loads((root / "data" / "engine-bin.json").read_text())["engine_bin"], str(default))
+            self.assertEqual(c.engine_for(make_cfg(str(model), 8081)), str(default))
+            self.assertEqual(c.engine_for(make_cfg(str(model), 8081), ""), str(default))
+            self.assertEqual(c.engine_for(make_cfg(str(model), 8081), str(override)), str(override))
+            with mock.patch.object(c.managed, "start") as start:
+                c.start(make_cfg(str(model), free_port()), "test", engine_bin=str(override))
+            self.assertEqual(start.call_args.kwargs["engine_bin"], str(override))
+            with self.assertRaises(ValueError):
+                c.set_engine_bin(str(root / "missing"))
+            self.assertEqual(c.engine_info()["engine_bin"], str(default))
+            self.assertEqual(c.set_engine_bin("")["engine_bin"], ctl.engine_bin_of(None))
 
 
 class HttpGuards(unittest.TestCase):

@@ -332,6 +332,8 @@ EXPERT_LETTERS = ("V", "P", "R", "S")
 EXPERT_STYLES = ("vram", "peer", "cpu", "ssd")
 EXPERT_MAX_COLS = 32                       # 64 terminal cells: a bounded column, not the whole screen
 EXPERT_HONEYCOMB_MAX_COLS = 24             # 24 three-cell honeycomb cells: 72 columns including gaps
+EXPERT_HONEYCOMB_CELL_ASPECT = 1.5         # a three-column terminal cell is about 1.5 rows tall
+EXPERT_HONEYCOMB_TARGET_ASPECT = 1.6       # the browser's map is a balanced column, not a wide strip
 
 
 def _finite_number(value) -> float | None:
@@ -369,6 +371,37 @@ def _expert_intensity(value) -> int:
     if opacity >= .45:
         return 1
     return 0
+
+
+def _honeycomb_grid(total: int, available_cols: int, max_rows: int) -> tuple[int, int, int]:
+    """Choose (columns, rows, shown) for a bounded, browser-like honeycomb grid.
+
+    Prefer the most cells among layouts whose visual aspect ratio is roughly 1..2.5.  On a tiny
+    terminal that rule can leave only a handful of cells, so density wins there rather than making
+    the map disappear.  The aspect is approximate: terminal fonts are not square SVG hexagons.
+    """
+    total = max(1, int(total))
+    available_cols = max(1, min(int(available_cols), total))
+    max_rows = max(1, int(max_rows))
+    candidates = []
+    for cols in range(1, available_cols + 1):
+        rows = min(max_rows, (total + cols - 1) // cols)
+        shown = min(total, cols * rows)
+        aspect = cols * EXPERT_HONEYCOMB_CELL_ASPECT / rows
+        candidates.append((cols, rows, shown, aspect))
+    balanced = [c for c in candidates if 1.0 <= c[3] <= 2.5]
+    if balanced:
+        balanced_shown = max(c[2] for c in balanced)
+        if balanced_shown >= min(total, max(8, total // 4)):
+            candidates = [c for c in balanced if c[2] == balanced_shown]
+        else:
+            shown = max(c[2] for c in candidates)
+            candidates = [c for c in candidates if c[2] == shown]
+    else:
+        shown = max(c[2] for c in candidates)
+        candidates = [c for c in candidates if c[2] == shown]
+    best = min(candidates, key=lambda c: (abs(c[3] - EXPERT_HONEYCOMB_TARGET_ASPECT), -c[0]))
+    return best[0], best[1], best[2]
 
 
 def _expert_split(tier_ids: list[int], shares: list, count: int) -> list[int | None]:
@@ -2094,7 +2127,8 @@ class Tui:
         cell_width = 3 if honeycomb else 2
         stagger = 1 if honeycomb else 0
         max_cols = EXPERT_HONEYCOMB_MAX_COLS if honeycomb else EXPERT_MAX_COLS
-        cols = min(max_cols, max(2, (w - 2 * (self.GUT + 3) - stagger) // cell_width))
+        available_cols = min(max_cols, max(2, (w - 2 * (self.GUT + 3) - stagger) // cell_width))
+        cols = available_cols
 
         if dense:
             title = "Weights"
@@ -2125,10 +2159,18 @@ class Tui:
             vram_share = (hit or 0.0) * (1.0 - peer)
             headline = f"{vram_share * 100:.1f}% VRAM" if hit is not None else title
             details = []
-            if hit is not None:
+            if hit is not None and not honeycomb:
                 details.extend([f"Over PCIe {peer * 100:.1f}%", f"CPU {cpu * 100:.1f}%"])
+            if honeycomb and expert_slots is not None and expert_total is not None and expert_total > 0:
+                details.append(f"{int(expert_slots):,} of {int(expert_total):,} experts held in VRAM slots")
             if spill:
-                details.append(f"SSD {ssd_share * 100:.1f}%")
+                spill_text = f"SSD {ssd_share * 100:.1f}%"
+                spill_experts = _finite_number(spill.get("experts"))
+                if spill_experts is not None:
+                    spill_text += f" · {int(spill_experts):,} experts on SSD"
+                if spill_bytes > 0:
+                    spill_text += f" · {spill_bytes / 1024 ** 3:.1f} GiB"
+                details.append(spill_text)
             fallback_note = "Each cell is an equal share of the last request's lookups"
 
         if has_map:
@@ -2146,17 +2188,24 @@ class Tui:
             raw_routed = raw_map.get("routed")
             routed = ([max(0.0, _finite_number(value) or 0.0) for value in raw_routed]
                       if isinstance(raw_routed, list) and len(raw_routed) == len(tiers) else [0.0] * len(tiers))
-            cols = min(cols, len(tiers))
-            natural_rows = max(1, (len(tiers) + cols - 1) // cols)
-            rows = min(max_rows, natural_rows)
-            count = min(len(tiers), cols * rows)
+            if honeycomb:
+                cols, _rows, count = _honeycomb_grid(len(tiers), available_cols, max_rows)
+            else:
+                cols = min(cols, len(tiers))
+                natural_rows = max(1, (len(tiers) + cols - 1) // cols)
+                rows = min(max_rows, natural_rows)
+                count = min(len(tiers), cols * rows)
             indices = _expert_sample_indices(len(tiers), count)
             cells = [(tiers[i], recent[i], routed[i]) for i in indices]
             note = f"{len(tiers):,} of {total:,} experts sampled"
             if count < len(tiers):
                 note += f" · showing {count:,}"
         else:
-            count = min(640, cols * max_rows)
+            if honeycomb:
+                target = min(640, available_cols * max_rows)
+                cols, _rows, count = _honeycomb_grid(target, available_cols, max_rows)
+            else:
+                count = min(640, cols * max_rows)
             split = _expert_split(tier_ids, shares, count)
             if all(tier is None for tier in split):
                 return [self._section(w, title), self._row(w, self._indented("no location data yet", "dim", 1))]
@@ -2169,7 +2218,12 @@ class Tui:
         if details:
             lines.extend(self._wrapped(w, " · ".join(details), "dim", 3))
         legend = "V VRAM · P peer · R RAM · S SSD"
-        if has_map and not honeycomb:
+        if not dense and honeycomb and hit is not None:
+            legend = (f"V VRAM {vram_share * 100:.1f}% · Over PCIe {peer * 100:.1f}% · "
+                      f"CPU {cpu * 100:.1f}%")
+            if spill:
+                legend += f" · SSD {ssd_share * 100:.1f}%"
+        elif has_map and not honeycomb:
             legend += " · bright: recent · ! RAM/SSD read"
         lines.extend(self._wrapped(w, legend, "dim", 3))
         for row, start in enumerate(range(0, len(cells), cols)):

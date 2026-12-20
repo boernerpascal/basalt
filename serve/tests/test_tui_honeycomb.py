@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from desktop.api import Api
-from desktop.tui import STYLES, Tui, _cells
+from desktop.tui import STYLES, Tui, _cells, _honeycomb_grid
 from serve.tests.test_controller import Panel
 
 
@@ -43,6 +43,29 @@ class HoneycombMap(unittest.TestCase):
     def left_of(row: list) -> int:
         first = next(i for i, (text, _style) in enumerate(row) if text == "V")
         return sum(_cells(text) for text, _style in row[:first])
+
+    def test_honeycomb_grid_balances_small_maps_and_keeps_density_on_tiny_screens(self):
+        cols, rows, shown = _honeycomb_grid(8, 24, 10)
+        self.assertEqual((cols, rows, shown), (3, 3, 8))
+        self.assertLess(cols, 24)
+        self.assertEqual(_honeycomb_grid(576, 24, 20), (24, 20, 480))
+        # A tiny terminal may not have a balanced layout with enough cells; it still shows a map.
+        self.assertEqual(_honeycomb_grid(576, 9, 2), (9, 2, 18))
+
+    def test_full_screen_details_include_vram_slots_and_spill(self):
+        self.t.server_metrics = {
+            "engine": {"expert_slots": 4, "expert_total": 8,
+                       "spill": {"experts": 2, "bytes": 1.5 * 1024 ** 3}},
+            "requests": [{"hit_rate": 0.75, "pcie_share": 0.1, "ssd_share": 0.05}],
+            "experts_map": None,
+        }
+        text = "\n".join(text_of(line) for line in self.t._expert_content(120, max_rows=10, honeycomb=True))
+        self.assertIn("V VRAM 67.5%", text)
+        self.assertIn("Over PCIe 10.0%", text)
+        self.assertIn("CPU 17.5%", text)
+        self.assertIn("4 of 8 experts held in VRAM slots", text)
+        self.assertIn("2 experts on SSD", text)
+        self.assertIn("1.5 GiB", text)
 
     def test_full_screen_rows_stagger_and_have_cell_gaps(self):
         lines = self.t._expert_content(120, max_rows=10, honeycomb=True)

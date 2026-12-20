@@ -618,6 +618,21 @@ class ManagedServer:
         except (OSError, ValueError):
             return None
 
+    def metrics(self) -> dict | None:
+        """The running server's UI metrics, or None while it is not ready to answer them."""
+        with self.lock:
+            proc = self.proc
+            if self.state != "ready" or proc is None or proc.poll() is not None or not self.port:
+                return None
+            host, port = self.host, self.port
+        url = f"http://{url_host(host)}:{port}/metrics"
+        try:
+            with urllib.request.urlopen(url, timeout=2) as response:
+                data = json.loads(response.read().decode("utf-8", "replace"))
+        except (OSError, ValueError, urllib.error.HTTPError):
+            return None
+        return data if isinstance(data, dict) else None
+
     def _monitor(self) -> None:
         """The process's real state, from the process and its /health: starting until the page answers, loading
         while the first weights load, ready once; a child that ends on its own failed, one the panel stopped did
@@ -1303,6 +1318,11 @@ def make_handler(ctrl: Controller):
                 if path == "/api/state":
                     ctrl._last_poll = time.time()
                     return self._json(200, ctrl.state())
+                if path == "/api/metrics":
+                    data = ctrl.managed.metrics()
+                    if data is None:
+                        return self._json(503, {"error": {"message": "the managed server has no metrics yet"}})
+                    return self._json(200, data)
                 if path == "/api/profiles":
                     return self._json(200, {"profiles": ctrl.profiles()})
                 if path == "/api/models":

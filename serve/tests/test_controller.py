@@ -788,6 +788,18 @@ class HttpGuards(unittest.TestCase):
         self.addCleanup(self.panel.close)
         self.model = str(self.dir / "m.basalt")
 
+    def test_metrics_are_proxied_for_the_ready_managed_server(self):
+        code, _body, _ = self.panel.request("GET", "/api/metrics")
+        self.assertEqual(code, 503)
+        port = free_port()
+        self.panel.ctl.start(make_cfg(self.model, port, load=0), "metrics",
+                             spawn_argv=[sys.executable, FAKE, "--config", "{config}"])
+        wait_for(lambda: self.panel.ctl.state()["state"] == "ready", "the fake server to become ready")
+        code, body, _ = self.panel.request("GET", "/api/metrics")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["experts_map"]["total"], 8)
+        self.assertEqual(body["requests"][0]["hit_rate"], 0.89)
+
     def test_the_page_and_its_assets(self):
         code, body, r = self.panel.request("GET", "/")
         self.assertEqual(code, 200)

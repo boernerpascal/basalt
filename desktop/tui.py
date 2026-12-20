@@ -2,7 +2,7 @@
 
 Design: the screen is built around what a run needs and nothing else. The Main page carries the three
 decisions -- which model, at what context, with how many requests in parallel -- each one row that
-Left/Right changes and Enter lists or types, and under them the server's Start and Stop. Everything else
+Left/Right changes and Enter lists or types, with the managed server's expert map and Start/Stop below. Everything else
 lives on the Settings page: the rest of the form in its groups, the registry, the profiles, import and
 export, and the panel's port; the Logs page follows the server's output like a terminal. The panel's field
 definitions (/api/fields) remain the single source of the form, desktop/forms.py every mapping the window
@@ -34,6 +34,7 @@ the design and not an accident of the terminal's theme.
 from __future__ import annotations
 
 import json
+import math
 import queue
 from bisect import bisect_left
 import re
@@ -127,6 +128,9 @@ PALETTE = {                        # name: (the token it is, its hex, the neares
     "olivine": ("--olivine", "#A3B84B", 143),
     "sulfur": ("--sulfur", "#E9C341", 221),
     "garnet": ("--garnet", "#D93A5B", 161),
+    "t-vram": ("--t-vram", "#C2CAD0", 251),
+    "t-peer": ("--t-peer", "#6E9CC9", 74),
+    "t-cpu": ("--t-cpu", "#5E6A75", 242),
     "ink": ("the ember button's own text", "#1B0A04", 232),
 }
 IDX_OF = {name: entry[2] for name, entry in PALETTE.items()}
@@ -195,6 +199,15 @@ STYLES: dict[str, tuple] = {
     "danger": ("garnet", None, False),      # and its .ctl-btn.danger
     "button-off": ("fg3", None, False),
     "input": ("fg", "surface", False),      # the open text edit, on the surface
+    "expert-vram": ("t-vram", None, False),
+    "expert-vram-recent": ("t-vram", None, True),
+    "expert-peer": ("t-peer", None, False),
+    "expert-peer-recent": ("t-peer", None, True),
+    "expert-cpu": ("t-cpu", None, False),
+    "expert-cpu-recent": ("t-cpu", None, True),
+    "expert-ssd": ("sulfur", None, False),
+    "expert-ssd-recent": ("sulfur", None, True),
+    "expert-miss": ("accent", None, True),
 }
 # The selected row keeps every segment's own colour and takes the fill behind it, as the page's selected
 # row does (.mon-row[aria-selected]); so each style a row can wear has a variant on that fill.
@@ -310,6 +323,50 @@ def _num(text) -> str:
     n = _int_or_none(text)
     return f"{n:,}" if n is not None else str(text)
 
+
+EXPERT_LETTERS = ("V", "P", "R", "S")
+EXPERT_STYLES = ("vram", "peer", "cpu", "ssd")
+
+
+def _finite_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _expert_sample_indices(size: int, count: int) -> list[int]:
+    """Evenly spaced sample indices, including the middle of each equal stretch."""
+    if size <= 0 or count <= 0:
+        return []
+    count = min(size, count)
+    if count == size:
+        return list(range(size))
+    return [((2 * i + 1) * size) // (2 * count) for i in range(count)]
+
+
+def _expert_split(tier_ids: list[int], shares: list, count: int) -> list[int | None]:
+    """Allocate cells by largest remainder; None means that no split was reported."""
+    weights = [max(0.0, _finite_number(share) or 0.0) for share in shares]
+    total = sum(weights)
+    if total <= 0:
+        return [None] * count
+    exact = [weight / total * count for weight in weights]
+    whole = [int(value) for value in exact]
+    left = count - sum(whole)
+    order = sorted(range(len(weights)), key=lambda i: exact[i] - whole[i], reverse=True)
+    for i in order:
+        if left <= 0:
+            break
+        whole[i] += 1
+        left -= 1
+    cells = [tier_ids[i] for i, number in enumerate(whole) for _ in range(number)]
+    return cells + [None] * (count - len(cells))
+
+
 class Tui:
     """The terminal UI's model: one config object the form edits, the panel's state behind it, the keys that
     drive both. Everything here is plain Python; run() is the only part that needs a terminal."""
@@ -335,6 +392,8 @@ class Tui:
         self.default_engine_found = False
         self.reg_defaults: dict[str, str] = {}    # the context and the requests the opened config carries
         self.state: dict = {"state": "stopped"}
+        self.server_metrics: dict | None = None
+        self._poll_metrics: dict | None = None
         self.data_dir = ""                        # the panel's data dir, from its first answer
         self.log_lines: list[dict] = []
         self.recent: list[dict] = []
@@ -512,6 +571,29 @@ class Tui:
                 self._pending.extend(lines)
             self._stop.wait(POLL_S)
 
+    def _metrics_once(self, state: dict) -> dict | None:
+        """One metrics answer; a stopped server or a lost connection simply means no map this round."""
+        if state.get("state") != "ready":
+            return None
+        try:
+            data = self.api.server_metrics()
+        except ApiError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _metrics_loop(self) -> None:
+        """Poll the managed server's metrics without holding up state and log polling."""
+        while not self._stop.is_set():
+            with self.lock:
+                state = self.state
+            try:
+                metrics = self._metrics_once(state)
+            except Exception:                   # one bad answer is one lost map, not a dead monitor thread
+                metrics = None
+            with self.lock:
+                self._poll_metrics = metrics
+            self._stop.wait(POLL_S)
+
     def tick(self) -> None:
         """One turn of the main loop: the poll's answers land, the workers' posts run, a rested model path is
         asked about."""
@@ -520,6 +602,7 @@ class Tui:
                 self.state = self._poll_state
                 self._poll_state = None
             lines, self._pending = self._pending, []
+            self.server_metrics = self._poll_metrics
         self.apply_state(self.state)
         if lines:
             self.append_log(lines)
@@ -539,6 +622,10 @@ class Tui:
             self.log_scroll = max(0, len(self.log_lines))
 
     def apply_state(self, st: dict) -> None:
+        if st.get("state") != "ready":
+            self.server_metrics = None
+            with self.lock:
+                self._poll_metrics = None
         rc = st.get("running_config")
         self.running_json = json.dumps(rc, sort_keys=True) if rc else None
         self.port_warning = str(st.get("port_warning") or "")
@@ -1924,10 +2011,129 @@ class Tui:
     def _blank(self) -> list:
         return []
 
+    def _expert_content(self, w: int) -> list:
+        """The web console's expert/weight map, reduced to terminal cells.
+
+        The server already samples the map and decays its recent-lookup counts. We only choose a
+        terminal-sized even sample; no activity is invented when the engine has not reported one.
+        """
+        metrics = self.server_metrics
+        if not isinstance(metrics, dict):
+            if self.state.get("state") == "ready":
+                return [self._section(w, "Experts"),
+                        self._row(w, self._indented("waiting for server metrics", "dim", 1))]
+            return []
+        eng = metrics.get("engine") if isinstance(metrics.get("engine"), dict) else {}
+        requests = metrics.get("requests") if isinstance(metrics.get("requests"), list) else []
+        request = requests[0] if requests and isinstance(requests[0], dict) else {}
+        host_weight = _finite_number(eng.get("host_weight_bytes"))
+        dense = host_weight is not None and host_weight > 0
+        raw_map = metrics.get("experts_map")
+        has_map = (not dense and isinstance(raw_map, dict) and isinstance(raw_map.get("tier"), list)
+                   and bool(raw_map["tier"]))
+        spill = eng.get("spill") if isinstance(eng.get("spill"), dict) else {}
+        spill_bytes = max(0.0, _finite_number(spill.get("bytes")) or 0.0)
+        expert_slots = _finite_number(eng.get("expert_slots"))
+        expert_total = _finite_number(eng.get("expert_total"))
+        resident = (not spill and expert_slots is not None and expert_total is not None
+                    and expert_total > 0 and expert_slots >= expert_total)
+        hit = 1.0 if resident else _finite_number(request.get("hit_rate"))
+        peer = max(0.0, _finite_number(request.get("pcie_share")) or 0.0)
+        ssd_share = max(0.0, _finite_number(request.get("ssd_share")) or 0.0) if spill else 0.0
+        # Two terminal cells per expert: its tier letter and an activity marker.
+        cols = min(16, max(4, (w - self.GUT - 4) // 2))
+
+        if dense:
+            title = "Weights"
+            gpu = _finite_number(eng.get("gpu_weight_bytes"))
+            ram = sum(max(0.0, _finite_number(eng.get(key)) or 0.0)
+                      for key in ("host_weight_bytes", "host_embedding_bytes", "host_vision_bytes"))
+            tier_ids, shares = [0, 2, 3], [gpu or 0.0, ram, spill_bytes]
+            headline = f"{gpu / 1024 ** 3:.1f} GiB VRAM" if gpu is not None else "Weights"
+            details = []
+            if ram > 0:
+                details.append(f"{ram / 1024 ** 3:.1f} GiB RAM")
+            if spill_bytes > 0:
+                details.append(f"{spill_bytes / 1024 ** 3:.1f} GiB SSD")
+            if not details:
+                details.append("all weights on the GPU")
+            fallback_note = "Each cell is an equal share of the weights' bytes"
+        else:
+            title = "Experts"
+            if hit is None and not has_map:
+                return [self._section(w, title),
+                        self._row(w, self._indented("no expert lookup data yet", "dim", 1))]
+            cpu = max(0.0, (1.0 - (hit or 0.0)) * (1.0 - peer) - ssd_share) if hit is not None else 0.0
+            tier_ids = [0, 1, 2]
+            shares = [(hit or 0.0) * (1.0 - peer), peer, cpu]
+            if spill:
+                tier_ids.append(3)
+                shares.append(ssd_share)
+            headline = f"{(hit or 0.0) * 100:.1f}% VRAM" if hit is not None else title
+            details = []
+            if hit is not None:
+                details.extend([f"Over PCIe {peer * 100:.1f}%", f"CPU {cpu * 100:.1f}%"])
+            if spill:
+                details.append(f"SSD {ssd_share * 100:.1f}%")
+            fallback_note = "Each cell is an equal share of the last request's lookups"
+
+        if has_map:
+            raw_tiers = raw_map["tier"]
+            total_number = _finite_number(raw_map.get("total"))
+            total = int(total_number) if total_number is not None and total_number > 0 else len(raw_tiers)
+            tiers = []
+            for value in raw_tiers:
+                number = _finite_number(value)
+                tier = int(number) if number is not None else 2
+                tiers.append(tier if 0 <= tier <= 3 else 2)
+            raw_recent = raw_map.get("recent")
+            recent = ([max(0.0, _finite_number(value) or 0.0) for value in raw_recent]
+                      if isinstance(raw_recent, list) and len(raw_recent) == len(tiers) else [None] * len(tiers))
+            raw_routed = raw_map.get("routed")
+            routed = ([max(0.0, _finite_number(value) or 0.0) for value in raw_routed]
+                      if isinstance(raw_routed, list) and len(raw_routed) == len(tiers) else [0.0] * len(tiers))
+            cols = min(cols, len(tiers))
+            rows = min(6, max(1, (len(tiers) + cols - 1) // cols))
+            count = min(len(tiers), cols * rows)
+            indices = _expert_sample_indices(len(tiers), count)
+            cells = [(tiers[i], recent[i], routed[i]) for i in indices]
+            note = f"{len(tiers):,} of {total:,} experts sampled"
+            if count < len(tiers):
+                note += f" · showing {count:,}"
+        else:
+            count = min(64, cols * 6)
+            split = _expert_split(tier_ids, shares, count)
+            if all(tier is None for tier in split):
+                return [self._section(w, title), self._row(w, self._indented("no location data yet", "dim", 1))]
+            cells = [(tier, None, 0.0) for tier in split if tier is not None]
+            note = f"{fallback_note} (1/{count})"
+
+        lines = [self._section(w, title, headline)]
+        if details:
+            lines.extend(self._wrapped(w, " · ".join(details), "dim", 3))
+        legend = "V VRAM · P peer · R RAM · S SSD"
+        if has_map:
+            legend += " · * recent · ! RAM/SSD read"
+        lines.extend(self._wrapped(w, legend, "dim", 3))
+        for start in range(0, len(cells), cols):
+            segments = []
+            for tier, recent_value, routed_value in cells[start:start + cols]:
+                letter = EXPERT_LETTERS[tier]
+                hot = recent_value is not None and recent_value > 0.0
+                miss = tier >= 2 and routed_value > 0
+                marker = "!" if miss else ("*" if hot else " ")
+                style = f"expert-{EXPERT_STYLES[tier]}" + ("-recent" if hot else "")
+                if miss:
+                    style = "expert-miss"
+                segments.append((letter + marker, style))
+            lines.append(self._row(w, [(" " * (self.GUT + 3), "text")] + segments))
+        lines.extend(self._wrapped(w, note, "dim", 3))
+        return lines
+
     # --- the main page: the three decisions and the server ---------------------------------
     def _main_content(self, w: int, h: int) -> list:
         """The main page: the model, the context and the parallel requests -- each one a labelled row whose
-        value carries what Left/Right and Enter act on -- and under them the server's Start and Stop, then
+        value carries what Left/Right and Enter act on -- then the expert map, the server's Start and Stop,
         the note and the state. The focus bar stands beside the focused row's label."""
         built: list = []
         self._line_of, self._line_of_page = {}, self.page
@@ -2007,6 +2213,12 @@ class Tui:
         else:
             built.append(value_row([("the model's most", "dim")]))
         built.append(self._blank())
+
+        # --- the managed server's expert/weight map, when it has metrics to show
+        expert = self._expert_content(w)
+        if expert:
+            built.extend(expert)
+            built.append(self._blank())
 
         # --- the server's two actions: the one that can act wears its own colour
         self._line_of[3] = len(built)
@@ -2726,6 +2938,7 @@ def run(api: Api, panel_port: int) -> int:
         print(f"[controller] error: {e}", file=sys.stderr)
         return 1
     threading.Thread(target=tui._poll_loop, daemon=True, name="tui-poll").start()
+    threading.Thread(target=tui._metrics_loop, daemon=True, name="tui-metrics").start()
     try:
         curses.wrapper(_loop, tui)
     except KeyboardInterrupt:

@@ -409,6 +409,43 @@ class MainPage(unittest.TestCase):
         self.assertIn("262,144 tokens", text)
         self.assertIn("the model's own: 462000", text)
 
+    def test_the_expert_map_uses_the_servers_sample_and_summary(self):
+        self.t.state = {"state": "ready", "endpoint": "http://127.0.0.1:8080/"}
+        self.t.server_metrics = {
+            "engine": {"expert_slots": 4, "expert_total": 8},
+            "experts_map": {"total": 8, "tier": [0, 1, 2, 2, 0, 1, 2, 2],
+                            "routed": [2, 0, 1, 0, 0, 0, 3, 0], "recent": [4, 0, 1, 0, 0, 0, 2, 0]},
+            "requests": [{"hit_rate": 0.89, "pcie_share": 0.0}],
+        }
+        text = frame_text(self.t, 100, 50)
+        self.assertIn("Experts", text)
+        self.assertIn("89.0% VRAM", text)
+        self.assertIn("Over PCIe 0.0%", text)
+        self.assertIn("CPU 11.0%", text)
+        self.assertIn("8 of 8 experts sampled", text)
+        self.assertIn("V VRAM", text)
+        self.assertIn("V*", text)
+        self.assertIn("R!", text)
+
+    def test_the_expert_map_has_a_lookup_split_before_the_sample_arrives(self):
+        self.t.state = {"state": "ready"}
+        self.t.server_metrics = {"engine": {}, "experts_map": None,
+                                 "requests": [{"hit_rate": 0.75, "pcie_share": 0.1}]}
+        text = frame_text(self.t, 100, 50)
+        self.assertIn("75.0% VRAM", text)
+        self.assertIn("1/64", text)
+
+    def test_a_dense_model_draws_weight_location_instead_of_experts(self):
+        self.t.state = {"state": "ready"}
+        self.t.server_metrics = {"engine": {"host_weight_bytes": 256 * 1024 ** 2,
+                                            "gpu_weight_bytes": 512 * 1024 ** 2,
+                                            "host_embedding_bytes": 256 * 1024 ** 2},
+                                 "experts_map": None, "requests": []}
+        text = frame_text(self.t, 100, 50)
+        self.assertIn("Weights", text)
+        self.assertIn("0.5 GiB VRAM", text)
+        self.assertIn("0.5 GiB RAM", text)
+
     def test_start_without_a_model_names_the_gap(self):
         self.t.values["model"] = ""
         act(self.t, "s")
@@ -1429,6 +1466,7 @@ class Answers(unittest.TestCase):
             import serve.controller as c
             self.fields_def = c.FIELD_DEFS
             self.state_answer = {"state": "loading"}
+            self.metrics_answer = None
 
         def fields(self):
             return self.fields_def
@@ -1447,6 +1485,18 @@ class Answers(unittest.TestCase):
 
         def logs(self, after=0, limit=300):
             return {"lines": [{"msg": "a line"}], "last": "not a whole number"}
+
+        def server_metrics(self):
+            return self.metrics_answer
+
+    def test_metrics_are_only_read_while_the_managed_server_is_ready(self):
+        odd = self.Odd()
+        t = dtui.Tui(odd, 46515)
+        odd.metrics_answer = {"experts_map": {"tier": [0]}}
+        self.assertIsNone(t._metrics_once({"state": "loading"}))
+        self.assertEqual(t._metrics_once({"state": "ready"}), odd.metrics_answer)
+        odd.metrics_answer = None
+        self.assertIsNone(t._metrics_once({"state": "ready"}))
 
     def test_a_panel_that_sends_no_fields_is_a_refusal_and_not_a_traceback(self):
         t = dtui.Tui(self.Odd(), 46515)

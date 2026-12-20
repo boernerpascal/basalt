@@ -52,6 +52,17 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/metrics":
+            obj = {"engine": {"model": model, "expert_slots": 4, "expert_total": 8},
+                   "experts_map": {"total": 8, "tier": [0, 1, 2, 2, 0, 1, 2, 2],
+                                   "routed": [2, 0, 1, 0, 0, 0, 3, 0], "recent": [4, 0, 1, 0, 0, 0, 2, 0]},
+                   "requests": [{"hit_rate": 0.89, "pcie_share": 0.0}]}
+            body = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/":
             body = b"<html><body>fake dashboard</body></html>"
             self.send_response(200)

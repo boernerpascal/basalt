@@ -70,6 +70,9 @@ class Api:
         query = f"limit={limit}" if after is None else f"after={after}&limit={limit}"
         return self.get(f"/api/logs?{query}")
 
+    def server_metrics(self):
+        return self.get("/api/metrics")
+
     def model_info(self, path: str):
         return self.get(f"/api/model-info?path={urllib.parse.quote(path, safe='')}")
 

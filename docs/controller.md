@@ -95,8 +95,9 @@ follows the server's `/metrics`; while the server is stopped or has not produced
 preview grows with the terminal in height, stays a centered rectangular column with margins, and pairs each tier
 letter with a recent-lookup intensity glyph. **e** opens a
 full-screen honeycomb prototype for larger terminals, with staggered rows, spaced cells, a balanced responsive
-aspect ratio, tier percentages and VRAM/SSD details, and the activity key below the grid; **e** again or **Esc**
-returns to the compact rectangular view. The model row flips through
+aspect ratio, tier percentages and VRAM/SSD details, and the activity key below the grid. Its header shows the
+current **Decode** and **Prefill** speeds in tok/s, using live values while active and the browser's last-request
+fallbacks otherwise; **e** again or **Esc** returns to the compact rectangular view. The model row flips through
 the registered models. Its list also offers **Detect models in a folder** and **Point at a model file**, so an
 explicit pack path remains available; the context steps through the sizes the docs name and types any token count;
 the parallel requests step within Basalt's own 1..64. Each row says the model's own default beside the value when

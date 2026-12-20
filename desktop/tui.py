@@ -373,6 +373,50 @@ def _expert_intensity(value) -> int:
     return 0
 
 
+def _request_read_rate(request: dict) -> float | None:
+    """The browser's meaningful prefill rate: newly read tokens per second, at least 512 tokens."""
+    prompt = _finite_number(request.get("prompt_tokens")) or 0.0
+    reused = _finite_number(request.get("reused")) or 0.0
+    prompt_ms = _finite_number(request.get("prompt_ms"))
+    read = prompt - reused
+    if prompt_ms is None or prompt_ms <= 0 or read < 512:
+        return None
+    rate = read / (prompt_ms / 1000)
+    return rate if math.isfinite(rate) else None
+
+
+def _speed_figures(metrics: dict) -> dict:
+    """Decode and prefill figures with the same live/last-request rules as the browser."""
+    if not isinstance(metrics, dict):
+        metrics = {}
+    live = metrics.get("live") if isinstance(metrics.get("live"), dict) else {}
+    requests = [r for r in (metrics.get("requests") if isinstance(metrics.get("requests"), list) else [])
+                if isinstance(r, dict)]
+    state = live.get("state")
+    decode_live = _finite_number(live.get("tok_s")) if state == "generating" else None
+    decode = decode_live
+    decode_note = "live" if decode_live is not None else ""
+    if decode is None:
+        for request in requests:
+            decode = _finite_number(request.get("decode_tok_s"))
+            if decode is not None:
+                decode_note = "last request"
+                break
+    prefill_live = _finite_number(live.get("prefill_tok_s_mean")) if state == "reading" else None
+    prefill_is_live = prefill_live is not None and prefill_live > 0
+    prefill = prefill_live if prefill_is_live else None
+    prefill_note = "live" if prefill_is_live else ""
+    if not prefill_is_live:
+        for i, request in enumerate(requests):
+            rate = _request_read_rate(request)
+            if rate is not None:
+                prefill = rate
+                prefill_note = "last request" if i == 0 else "last read"
+                break
+    return {"decode": decode, "decode_live": decode_live is not None, "decode_note": decode_note,
+            "prefill": prefill, "prefill_live": prefill_is_live, "prefill_note": prefill_note}
+
+
 def _honeycomb_grid(total: int, available_cols: int, max_rows: int) -> tuple[int, int, int]:
     """Choose (columns, rows, shown) for a bounded, browser-like honeycomb grid.
 
@@ -2091,6 +2135,22 @@ class Tui:
     def _blank(self) -> list:
         return []
 
+    def _speed_lines(self, w: int) -> list:
+        """The browser's two headline speeds, in the full-screen header's existing row."""
+        figures = _speed_figures(self.server_metrics if isinstance(self.server_metrics, dict) else {})
+        decode = "-" if figures["decode"] is None else f"{figures['decode']:,.1f} tok/s"
+        prefill = "-" if figures["prefill"] is None else f"{figures['prefill']:,.0f} tok/s"
+        decode_note = f" ({figures['decode_note']})" if figures["decode_note"] else ""
+        prefill_note = f" ({figures['prefill_note']})" if figures["prefill_note"] else ""
+        plain = f"Full screen · Decode {decode}{decode_note} · Prefill {prefill}{prefill_note}"
+        segments = [(" " * self.GUT, "text"), ("Full screen · ", "head"), ("Decode ", "dim"),
+                    (decode, "accent" if figures["decode_live"] else "text"), (decode_note, "dim"),
+                    (" · Prefill ", "dim"), (prefill, "accent" if figures["prefill_live"] else "text"),
+                    (prefill_note, "dim")]
+        if self._wide(segments) <= w:
+            return [self._row(w, segments)]
+        return self._wrapped(w, plain, "dim", 3)
+
     def _expert_content(self, w: int, max_rows: int = 6, honeycomb: bool = False) -> list:
         """The web console's expert/weight map, reduced to terminal cells.
 
@@ -2265,7 +2325,7 @@ class Tui:
             if not expert:
                 expert = [self._section(w, "Experts"),
                           self._row(w, self._indented("server metrics are not available while stopped", "dim", 1))]
-            built = [self._row(w, self._indented("Full screen · honeycomb · e compact · Esc Main", "dim", 1))]
+            built = self._speed_lines(w)
             built.extend(expert)
             return self._window(w, h, built)
         v = self.values

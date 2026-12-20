@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from desktop.api import Api
-from desktop.tui import STYLES, Tui, _cells, _honeycomb_grid
+from desktop.tui import STYLES, Tui, _cells, _honeycomb_grid, _speed_figures
 from serve.tests.test_controller import Panel
 
 
@@ -43,6 +43,42 @@ class HoneycombMap(unittest.TestCase):
     def left_of(row: list) -> int:
         first = next(i for i, (text, _style) in enumerate(row) if text == "V")
         return sum(_cells(text) for text, _style in row[:first])
+
+    def test_speed_figures_prefer_live_values_and_use_request_fallbacks(self):
+        metrics = {
+            "live": {"state": "generating", "tok_s": 123.4, "prefill_tok_s_mean": 9999},
+            "requests": [{"decode_tok_s": 100.0, "prompt_tokens": 1000, "reused": 0, "prompt_ms": 1000}],
+        }
+        figures = _speed_figures(metrics)
+        self.assertEqual((figures["decode"], figures["decode_note"]), (123.4, "live"))
+        self.assertEqual((figures["prefill"], figures["prefill_note"]), (1000.0, "last request"))
+        metrics["live"] = {"state": "reading", "tok_s": None, "prefill_tok_s_mean": 4500}
+        figures = _speed_figures(metrics)
+        self.assertEqual((figures["decode"], figures["decode_note"]), (100.0, "last request"))
+        self.assertEqual((figures["prefill"], figures["prefill_note"]), (4500, "live"))
+
+    def test_speed_figures_skip_short_reads_and_label_older_reads(self):
+        metrics = {
+            "live": {"state": "idle"},
+            "requests": [
+                {"decode_tok_s": 120, "prompt_tokens": 100, "reused": 0, "prompt_ms": 1},
+                {"decode_tok_s": 110, "prompt_tokens": 2000, "reused": 1000, "prompt_ms": 500},
+            ],
+        }
+        figures = _speed_figures(metrics)
+        self.assertEqual((figures["decode"], figures["decode_note"]), (120, "last request"))
+        self.assertEqual((figures["prefill"], figures["prefill_note"]), (2000.0, "last read"))
+
+    def test_full_screen_speed_strip_replaces_the_hint_row(self):
+        self.t.server_metrics = {
+            "live": {"state": "generating", "tok_s": 123.4},
+            "requests": [], "engine": {}, "experts_map": None,
+        }
+        self.t.expert_full = True
+        text = "\n".join(text_of(line) for line in self.t.frame(100, 30))
+        self.assertIn("Full screen", text)
+        self.assertIn("Decode 123.4 tok/s (live)", text)
+        self.assertIn("Prefill -", text)
 
     def test_honeycomb_grid_balances_small_maps_and_keeps_density_on_tiny_screens(self):
         cols, rows, shown = _honeycomb_grid(8, 24, 10)

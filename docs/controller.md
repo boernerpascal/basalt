@@ -88,9 +88,10 @@ and no window toolkit. The contract is the window's -- it attaches to a panel th
 starts one as its daemon, and quitting the terminal leaves the panel and the server it started on. `--port N`
 names the address to look for or start, as it does for the window.
 
-The screen is built around what a run needs. The Main page carries the three decisions and nothing else: which
-model, at what context, with how many requests in parallel -- each one a row that Left/Right changes and Enter
-lists or types -- and under them the server's Start and Stop, with the state below. The model row flips through
+The screen is built around what a run needs. The Main page carries the three decisions and the run's expert map:
+which model, at what context, with how many requests in parallel -- each one a row that Left/Right changes and Enter
+lists or types -- then the managed server's expert/weight map and its Start and Stop, with the state below. The map
+follows the server's `/metrics`; while the server is stopped or has not produced metrics yet, the row says so. The model row flips through
 the registered models. Its list also offers **Detect models in a folder** and **Point at a model file**, so an
 explicit pack path remains available; the context steps through the sizes the docs name and types any token count;
 the parallel requests step within Basalt's own 1..64. Each row says the model's own default beside the value when

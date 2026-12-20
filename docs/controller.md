@@ -88,20 +88,26 @@ and no window toolkit. The contract is the window's -- it attaches to a panel th
 starts one as its daemon, and quitting the terminal leaves the panel and the server it started on. `--port N`
 names the address to look for or start, as it does for the window.
 
-The screen is built around what a run needs. The Main page carries the three decisions and the run's expert map:
-which model, at what context, with how many requests in parallel -- each one a row that Left/Right changes and Enter
-lists or types -- then the managed server's expert/weight map and its Start and Stop, with the state below. The map
-follows the server's `/metrics`; while the server is stopped or has not produced metrics yet, the row says so. Its
-preview grows with the terminal in height, stays a centered rectangular column with margins, and pairs each tier
-letter with a recent-lookup intensity glyph. **e** opens a
-full-screen honeycomb prototype for larger terminals, with staggered rows, spaced cells, a balanced responsive
-aspect ratio, tier percentages and VRAM/SSD details, and the activity key below the grid. Its header shows the
-current **Decode** and **Prefill** speeds in tok/s, using live values while active and the browser's last-request
-fallbacks otherwise; **e** again or **Esc** returns to the compact rectangular view. The model row flips through
-the registered models. Its list also offers **Detect models in a folder** and **Point at a model file**, so an
-explicit pack path remains available; the context steps through the sizes the docs name and types any token count;
-the parallel requests step within Basalt's own 1..64. Each row says the model's own default beside the value when
-it differs, so what the run script tuned stays visible.
+The screen is built around what a run needs. The Main page carries the three decisions -- model, context and
+parallel requests -- then the managed server's expert/weight map and its Start and Stop, with the state below.
+Each decision is a row that Left/Right changes and Enter lists or types. The model row also offers **Detect models
+in a folder** and **Point at a model file**; the context accepts any token count, and parallel requests stay within
+Basalt's own 1..64 bound. A row shows the model's own default beside the value when they differ.
+
+### Terminal expert map
+
+- **Compact preview:** a centered, bounded rectangular grid. Each expert has a tier letter (`V`, `P`, `R`, `S`)
+  and a recent-lookup intensity glyph (`░`, `▒`, `▓`, `█`); `!` marks a RAM/SSD read. The grid grows in height
+  with the terminal and keeps margins instead of filling the whole screen.
+- **Full screen (`e`):** a honeycomb prototype with staggered rows, spaced cells and a responsive balanced aspect
+  ratio. The tier legend includes percentages and VRAM/SSD details, and the activity key sits below the grid.
+  Press **e** again or **Esc** to return to the compact view; Up/Down and PgUp/PgDn scroll the full view.
+- **Decode and Prefill:** the full-screen header shows both speeds in tok/s. It uses live values while generating
+  or reading, and the browser's last-request fallbacks otherwise. Prefill fallback ignores requests that read
+  fewer than 512 newly read tokens; the labels say **live**, **last request**, or **last read**.
+- **Dense models:** the map becomes a **Weights** view, including when `host_weight_bytes` is numeric zero (all
+  weights on the GPU). Expert maps and weight maps use only the managed server's ready `/metrics` data; while the
+  server is stopped or metrics are unavailable, the TUI says so rather than inventing activity.
 
 Defaults are preserved per model. Picking a registered model loads its stored config exactly -- the settings
 its dedicated run script uses. The terminal opens on the running server's own config when one runs, else on
@@ -115,8 +121,8 @@ model engine immediately; **R** also saves it in the registered model. The Logs 
 a terminal: scrolling back pauses it, and it follows the newest line again a moment after the last scroll; f toggles
 following. `?` lists the keys; in short: Tab and 1-3 move between the pages, Up/Down move over the rows, Enter acts on
 the focused row, Left/Right flip the model, step the context and the parallel requests and cycle a select's options,
-s and x start and stop the server from any page, PgUp/PgDn move a page at a time, Esc closes, cancels, clears or
-leaves the full-screen map, and q quits. On the Settings page, p/S/d pick, save and delete a profile, M/R/F pick, register and forget a registered model,
+**e** opens the full-screen expert map, s and x start and stop the server from any page, PgUp/PgDn move a page at a
+time, Esc closes, cancels, clears or leaves the full-screen map, and q quits. On the Settings page, p/S/d pick, save and delete a profile, M/R/F pick, register and forget a registered model,
 i/o import and export a config file, and m moves the panel's port. Folder detection scans the named folder's immediate
 `.basalt` files, reads their headers, and registers new packs using the current form as their settings template.
 Existing pack paths are left untouched,

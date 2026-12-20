@@ -75,9 +75,10 @@ python3 -m desktop                       # the same panel in a GTK window (Linux
 python3 -m desktop --tui                 # the same panel in the terminal
 ```
 
-The page needs only a browser; the window needs the system Python's GTK 4 and libadwaita (PyGObject); the
-terminal needs Python's curses module; and the panel runs on Python 3.12 or newer. Full guide, including the
-system-menu entries: [controller](docs/controller.md).
+The terminal's Main page includes a compact expert/weight map; **e** opens a full-screen honeycomb view with
+Decode and Prefill speeds. The page needs only a browser; the window needs the system Python's GTK 4 and
+libadwaita (PyGObject); the terminal needs Python's curses module; and the panel runs on Python 3.12 or newer.
+Full guide, including the system-menu entries: [controller](docs/controller.md).
 
 <p align="center"><img src="docs/img/controller-overview.png" alt="The Basalt controller window" width="760"></p>
 

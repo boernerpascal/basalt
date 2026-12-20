@@ -1450,8 +1450,8 @@ class Tui:
             return
         if sym == "enter":
             if f["type"] in ("select", "tri"):
-                values, _ = self._option_values(f)
-                self._picker(f["label"], [(v, v) for v in values],
+                values, labels = self._option_values(f)
+                self._picker(f["label"], list(zip(labels, values)),
                              lambda i: self._set_field(f, values[i]))
             else:
                 self._prompt(f["label"], self.values.get(f["key"], ""),

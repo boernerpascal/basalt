@@ -669,6 +669,25 @@ class SettingsPage(unittest.TestCase):
         self.t.key("left")
         self.assertEqual(self.t.values["kv"], "fp16")
 
+    def test_vision_is_a_select_with_labels_and_keeps_an_unlisted_gpu(self):
+        field = self.t._field_of("vision")
+        self.assertEqual(field["type"], "select")
+        focus_field(self.t, "settings", "vision")
+        self.t.values["vision"] = ""
+        self.t.key("right")
+        self.t.key("right")
+        self.assertEqual(self.t.values["vision"], "dynamic")
+        act(self.t, "enter")
+        labels = [label for label, _value in self.t.overlay["items"]]
+        self.assertIn("default (off)", labels)
+        self.assertIn("dynamic", labels)
+        self.assertNotIn("", labels)
+        act(self.t, "esc")
+        self.t.values["vision"] = "7"
+        values, labels = self.t._option_values(field)
+        self.assertEqual(values[-1], "7")
+        self.assertEqual(labels[-1], "7 (kept from the file)")
+
     def test_editing_a_field_takes_the_typed_words(self):
         focus_field(self.t, "settings", "alias")
         self.t.key("enter")

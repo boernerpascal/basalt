@@ -364,6 +364,15 @@ class Validation(unittest.TestCase):
             self.assertIsNotNone(info["error"])
             self.assertIn("meta section", info["error"])
 
+    def test_vision_choices_include_detected_gpus_without_changing_the_shared_definition(self):
+        with mock.patch.object(ctl, "_gpu_numbers", return_value=[0, 2]):
+            fields = ctl.form_fields()
+        vision = next(f for f in fields if f["key"] == "vision")
+        self.assertEqual(vision["type"], "select")
+        self.assertEqual([value for value, _label in vision["options"][-2:]], ["0", "2"])
+        shared = next(f for f in ctl.FIELD_DEFS if f["key"] == "vision")
+        self.assertNotIn(["0", "GPU 0"], shared["options"])
+
     def test_basalts_own_errors_come_back(self):
         def err(**entry):
             return ctl.validate_config(make_cfg(self.model, 8080, **entry), self.dir / "runs")
@@ -1078,6 +1087,8 @@ class HttpGuards(unittest.TestCase):
         self.assertEqual(keys[0], "model")
         self.assertIn("max-context", keys)
         self.assertIn("conversation-cache-disk-mib", keys)
+        vision = next(f for f in body["fields"] if f["key"] == "vision")
+        self.assertEqual(vision["type"], "select")
         self.assertTrue(all({"key", "where", "type", "group", "label"} <= set(f) for f in body["fields"]))
         code, body, _ = self.panel.request("GET", "/api/defaults")
         self.assertEqual((code, body["config"], body["error"]), (200, None, None))

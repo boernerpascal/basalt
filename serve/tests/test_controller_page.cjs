@@ -92,7 +92,8 @@ const FIELDS = [
   { key: "max-context", where: "engine", type: "int", group: "model", label: "Max context" },
   { key: "kv", where: "engine", type: "select", group: "model", label: "KV",
     options: [["", "default"], ["int8", "int8"]] },
-  { key: "vision", where: "entry", type: "text", group: "model", label: "Vision" },
+  { key: "vision", where: "entry", type: "select", group: "model", label: "Vision",
+    options: [["", "default (off)"], ["off", "off"], ["dynamic", "dynamic"], ["cpu", "cpu"], ["0", "GPU 0"]] },
   { key: "host", where: "server", type: "text", group: "server", label: "Host" },
   { key: "port", where: "server", type: "int", group: "server", label: "Port" },
   { key: "spec", where: "engine", type: "int", group: "draft", label: "Spec" },
@@ -126,6 +127,26 @@ const FIELDS = [
   assert.equal(cfg.engine.spec, 8, "the field after the bad one survives");
   assert.equal(cfg.engine.kv, "int8");
   assert.equal(cfg.models[0].model, "/m.basalt");
+}
+
+/* vision uses the same select mapping as KV, including an imported GPU outside the detected list */
+{
+  const ctx = makeCtx(async () => { throw new Error("unused"); });
+  const t = ctx.__t;
+  t.setFields(FIELDS);
+  const dom = standUpForm(ctx);
+  const dynamic = { version: 2, models: [{ vision: "dynamic" }], engine: {}, server: {} };
+  t.setBase(dynamic);
+  t.applyConfig(dynamic);
+  assert.equal(dom.getElementById("f-vision").value, "dynamic");
+  assert.equal(t.buildConfig().cfg.models[0].vision, "dynamic");
+  const importedGpu = { version: 2, models: [{ vision: "7" }], engine: {}, server: {} };
+  t.setBase(importedGpu);
+  t.applyConfig(importedGpu);
+  const vision = dom.getElementById("f-vision");
+  assert.equal(vision.value, "7");
+  assert.equal([...vision.options].some((o) => o.value === "7" && o.dataset.extra), true);
+  assert.equal(t.buildConfig().cfg.models[0].vision, "7");
 }
 
 /* invalid form values are errors, not silent type conversions or deleted settings */

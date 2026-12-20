@@ -88,7 +88,8 @@ FIELD_DEFS: list[dict] = [
      "options": [["", "default (the model's)"], ["fp16", "fp16"], ["fp8", "fp8"], ["int8", "int8"], ["nvfp4", "nvfp4"],
                  ["q4_0", "q4_0"], ["k8v4", "k8v4"], ["k8v5", "k8v5"]],
      "hint": "Each model takes its own values; Basalt refuses the others at start, and the panel shows that error."},
-    {"key": "vision", "where": "entry", "type": "text", "group": "model", "label": "Vision", "ph": "off",
+    {"key": "vision", "where": "entry", "type": "select", "group": "model", "label": "Vision",
+     "options": [["", "default (off)"], ["off", "off"], ["dynamic", "dynamic"], ["cpu", "cpu"]],
      "hint": "off (the default), dynamic, cpu or a GPU number. Needs a model file with a vision projector."},
     {"key": "temperature", "where": "entry", "type": "float", "group": "sample", "label": "Temperature",
      "hint": "0 is greedy; higher is more random. Empty: the model file's, else the engine's."},
@@ -146,6 +147,40 @@ FIELD_DEFS: list[dict] = [
     {"key": "checkpoint-pool-mib", "where": "engine", "type": "int", "group": "draft", "label": "Checkpoint pool",
      "unit": "MiB", "ph": "4096", "hint": "Page-locked RAM the checkpoints of every slot share."},
 ]
+
+
+def _gpu_numbers() -> list[int]:
+    """The GPU numbers a vision sidecar can use, or [] when nvidia-smi is unavailable."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if out.returncode != 0:
+        return []
+    numbers = []
+    for line in out.stdout.splitlines():
+        try:
+            number = int(line.strip())
+        except ValueError:
+            continue
+        if number >= 0 and number not in numbers:
+            numbers.append(number)
+    return numbers
+
+
+def form_fields() -> list[dict]:
+    """The form definitions, with the currently visible GPUs offered as vision choices.
+
+    GPU numbers remain valid imported values even when nvidia-smi cannot see them: the clients append
+    such a value to the select instead of discarding it.
+    """
+    fields = [dict(f) for f in FIELD_DEFS]
+    numbers = _gpu_numbers()
+    if numbers:
+        vision = next(f for f in fields if f["key"] == "vision")
+        vision["options"] = [*vision["options"], *[[str(n), f"GPU {n}"] for n in numbers]]
+    return fields
 
 
 def say(text: str) -> None:
@@ -1278,7 +1313,7 @@ def make_handler(ctrl: Controller):
                     cfg, error = ctrl.load_defaults()
                     return self._json(200, {"config": cfg, "error": error or None})
                 if path == "/api/fields":
-                    return self._json(200, {"fields": FIELD_DEFS})
+                    return self._json(200, {"fields": form_fields()})
                 if path == "/api/profile":
                     name = _query(query).get("name", [""])[0]
                     try:

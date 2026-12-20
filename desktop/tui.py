@@ -331,6 +331,7 @@ def _num(text) -> str:
 EXPERT_LETTERS = ("V", "P", "R", "S")
 EXPERT_STYLES = ("vram", "peer", "cpu", "ssd")
 EXPERT_MAX_COLS = 32                       # 64 terminal cells: a bounded column, not the whole screen
+EXPERT_HONEYCOMB_MAX_COLS = 24             # 24 three-cell honeycomb cells: 72 columns including gaps
 
 
 def _finite_number(value) -> float | None:
@@ -2057,7 +2058,7 @@ class Tui:
     def _blank(self) -> list:
         return []
 
-    def _expert_content(self, w: int, max_rows: int = 6) -> list:
+    def _expert_content(self, w: int, max_rows: int = 6, honeycomb: bool = False) -> list:
         """The web console's expert/weight map, reduced to terminal cells.
 
         The server already samples the map and decays its recent-lookup counts. We only choose a
@@ -2086,11 +2087,14 @@ class Tui:
         hit = 1.0 if resident else _finite_number(request.get("hit_rate"))
         peer = max(0.0, _finite_number(request.get("pcie_share")) or 0.0)
         ssd_share = max(0.0, _finite_number(request.get("ssd_share")) or 0.0) if spill else 0.0
-        # Two terminal cells per expert: its tier letter and an activity/intensity marker.
-        # A terminal cannot draw the browser's SVG hexagons, but it can keep the same bounded,
-        # rectangular column: cap the width, leave margins, and center the grid below.
+        # Two terminal cells per expert in the compact view.  The full-screen prototype uses
+        # three (letter, intensity, gap) and offsets alternate rows by one terminal column.
+        # A terminal cannot draw the browser's SVG hexagons, but it can keep a bounded grid.
         max_rows = max(1, int(max_rows))
-        cols = min(EXPERT_MAX_COLS, max(2, (w - 2 * (self.GUT + 3)) // 2))
+        cell_width = 3 if honeycomb else 2
+        stagger = 1 if honeycomb else 0
+        max_cols = EXPERT_HONEYCOMB_MAX_COLS if honeycomb else EXPERT_MAX_COLS
+        cols = min(max_cols, max(2, (w - 2 * (self.GUT + 3) - stagger) // cell_width))
 
         if dense:
             title = "Weights"
@@ -2159,17 +2163,19 @@ class Tui:
             cells = [(tier, None, 0.0) for tier in split if tier is not None]
             note = f"{fallback_note} (1/{count})"
 
-        map_left = max(self.GUT + 3, (w - cols * 2) // 2)
+        map_width = cols * cell_width + stagger
+        map_left = max(self.GUT + 3, (w - map_width) // 2)
         lines = [self._section(w, title, headline)]
         if details:
             lines.extend(self._wrapped(w, " · ".join(details), "dim", 3))
         legend = "V VRAM · P peer · R RAM · S SSD"
-        if has_map:
+        if has_map and not honeycomb:
             legend += " · bright: recent · ! RAM/SSD read"
         lines.extend(self._wrapped(w, legend, "dim", 3))
-        for start in range(0, len(cells), cols):
+        for row, start in enumerate(range(0, len(cells), cols)):
             segments = []
-            for tier, recent_value, routed_value in cells[start:start + cols]:
+            row_cells = cells[start:start + cols]
+            for column, (tier, recent_value, routed_value) in enumerate(row_cells):
                 letter = EXPERT_LETTERS[tier]
                 miss = tier >= 2 and routed_value > 0
                 level = _expert_intensity(recent_value) if has_map else 3
@@ -2182,7 +2188,12 @@ class Tui:
                 else:
                     marker = MARKS[f"expert{level}"] if has_map else MARKS["full"]
                     segments.append((marker, style))
-            lines.append(self._row(w, [(" " * map_left, "text")] + segments))
+                if honeycomb and column + 1 < len(row_cells):
+                    segments.append((" ", "text"))
+            row_left = map_left + (row % 2 if honeycomb else 0)
+            lines.append(self._row(w, [(" " * row_left, "text")] + segments))
+        if honeycomb and has_map:
+            lines.extend(self._wrapped(w, "Bright: recent · ! from RAM/SSD", "dim", map_left))
         lines.extend(self._wrapped(w, note, "dim", 3))
         return lines
 
@@ -2196,11 +2207,11 @@ class Tui:
         if self.expert_full:
             # The full view spends the content area on the map, not on the three form rows.  It has
             # its own scrolling because Up/Down and PgUp/PgDn still belong to the map in this mode.
-            expert = self._expert_content(w, max_rows=max(1, h - 6))
+            expert = self._expert_content(w, max_rows=max(1, h - 6), honeycomb=True)
             if not expert:
                 expert = [self._section(w, "Experts"),
                           self._row(w, self._indented("server metrics are not available while stopped", "dim", 1))]
-            built = [self._row(w, self._indented("Full screen · e compact · Esc Main", "dim", 1))]
+            built = [self._row(w, self._indented("Full screen · honeycomb · e compact · Esc Main", "dim", 1))]
             built.extend(expert)
             return self._window(w, h, built)
         v = self.values

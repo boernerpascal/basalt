@@ -1,0 +1,86 @@
+"""Prototype checks for the full-screen honeycomb expert-map layout."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from desktop.api import Api
+from desktop.tui import STYLES, Tui, _cells
+from serve.tests.test_controller import Panel
+
+
+def make_tui(panel: Panel) -> Tui:
+    t = Tui(Api(f"http://127.0.0.1:{panel.port}"), panel.port)
+    t._spawn = lambda fn: fn()
+    t.bootstrap()
+    return t
+
+
+def text_of(line: list) -> str:
+    return "".join(text for text, _style in line)
+
+
+class HoneycombMap(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.panel = Panel(Path(self.tmp.name))
+        self.addCleanup(self.panel.close)
+        self.t = make_tui(self.panel)
+        self.t.state = {"state": "ready"}
+        self.t.server_metrics = {
+            "engine": {}, "requests": [],
+            "experts_map": {"total": 200, "tier": [0] * 200,
+                            "routed": [0] * 200, "recent": [0] * 200},
+        }
+
+    @staticmethod
+    def map_rows(lines: list) -> list:
+        return [line for line in lines if any(text == "V" for text, _style in line)]
+
+    @staticmethod
+    def left_of(row: list) -> int:
+        first = next(i for i, (text, _style) in enumerate(row) if text == "V")
+        return sum(_cells(text) for text, _style in row[:first])
+
+    def test_full_screen_rows_stagger_and_have_cell_gaps(self):
+        lines = self.t._expert_content(120, max_rows=10, honeycomb=True)
+        rows = self.map_rows(lines)
+        self.assertGreaterEqual(len(rows), 4)
+        lefts = [self.left_of(row) for row in rows]
+        self.assertEqual(lefts[1] - lefts[0], 1)       # half of a two-character expert cell
+        self.assertEqual(lefts[2], lefts[0])
+        self.assertEqual(lefts[3], lefts[1])
+        for row in rows:
+            first = next(i for i, (text, _style) in enumerate(row) if text == "V")
+            self.assertTrue(any(text == " " for text, _style in row[first + 1:]),
+                            "honeycomb cells need a visible gap")
+            self.assertLessEqual(self.t._wide(row), 120)
+        map_last = max(i for i, line in enumerate(lines) if any(text == "V" for text, _style in line))
+        key = next(i for i, line in enumerate(lines) if "Bright: recent" in text_of(line))
+        self.assertGreater(key, map_last, "the activity key belongs below the honeycomb")
+
+    def test_compact_preview_keeps_its_unstaggered_rectangle(self):
+        lines = self.t._expert_content(120, max_rows=10)
+        rows = self.map_rows(lines)
+        self.assertTrue(rows)
+        self.assertEqual(len({self.left_of(row) for row in rows}), 1)
+        for row in rows:
+            first = next(i for i, (text, _style) in enumerate(row) if text == "V")
+            self.assertFalse(any(text == " " for text, _style in row[first + 1:]),
+                             "the compact preview is not the honeycomb prototype")
+
+    def test_full_screen_honeycomb_fits_every_terminal_size(self):
+        for w, h in ((40, 12), (80, 24), (120, 30), (200, 50)):
+            self.t.expert_full = True
+            lines = self.t.frame(w, h)
+            self.assertEqual(len(lines), h)
+            for line in lines:
+                self.assertLessEqual(self.t._wide(line), w, (w, h, text_of(line)))
+                for _text, style in line:
+                    self.assertIn(style, STYLES)
+
+
+if __name__ == "__main__":
+    unittest.main()

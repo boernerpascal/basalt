@@ -433,7 +433,7 @@ class MainPage(unittest.TestCase):
                                  "requests": [{"hit_rate": 0.75, "pcie_share": 0.1}]}
         text = frame_text(self.t, 100, 50)
         self.assertIn("67.5% VRAM", text)          # 75% hits, less the 10% peer share
-        self.assertIn("1/640", text)
+        self.assertIn("1/512", text)          # the bounded 32-column map, 16 rows at this size
 
     def test_expert_intensity_uses_the_browsers_recent_lookup_curve(self):
         self.assertEqual([dtui._expert_intensity(v) for v in (None, 0, 2, 8, 16)], [0, 0, 1, 2, 3])
@@ -447,15 +447,32 @@ class MainPage(unittest.TestCase):
         }
         compact = self.t._expert_content(100, max_rows=2)
         compact_text = "\n".join("".join(text for text, _style in line) for line in compact)
-        self.assertIn("showing 94", compact_text)
+        self.assertIn("showing 64", compact_text)
         act(self.t, "e")
         self.assertTrue(self.t.expert_full)
         self.assertEqual(self.t._focus_rows(), [])
         full_text = frame_text(self.t, 100, 50)
         self.assertIn("Full screen", full_text)
-        self.assertNotIn("showing 94", full_text)
+        self.assertNotIn("showing 64", full_text)
         act(self.t, "esc")
         self.assertFalse(self.t.expert_full)
+
+    def test_the_expert_map_is_a_bounded_centered_rectangle(self):
+        self.t.state = {"state": "ready"}
+        self.t.server_metrics = {
+            "engine": {}, "requests": [],
+            "experts_map": {"total": 200, "tier": [0] * 200,
+                            "routed": [0] * 200, "recent": [0] * 200},
+        }
+        lines = self.t._expert_content(120, max_rows=10)
+        map_rows = [line for line in lines if any(text == "V" for text, _style in line)]
+        self.assertTrue(map_rows)
+        for line in map_rows:
+            first = next(i for i, (text, _style) in enumerate(line) if text == "V")
+            left = sum(dtui._cells(text) for text, _style in line[:first])
+            content = sum(dtui._cells(text) for text, _style in line[first:])
+            self.assertEqual(left, 28)                 # (120 - 64) / 2, not a full-width row
+            self.assertLessEqual(content, 64)
 
     def test_a_dense_model_draws_weight_location_instead_of_experts(self):
         self.t.state = {"state": "ready"}

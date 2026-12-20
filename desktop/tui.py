@@ -330,6 +330,7 @@ def _num(text) -> str:
 
 EXPERT_LETTERS = ("V", "P", "R", "S")
 EXPERT_STYLES = ("vram", "peer", "cpu", "ssd")
+EXPERT_MAX_COLS = 32                       # 64 terminal cells: a bounded column, not the whole screen
 
 
 def _finite_number(value) -> float | None:
@@ -2086,10 +2087,10 @@ class Tui:
         peer = max(0.0, _finite_number(request.get("pcie_share")) or 0.0)
         ssd_share = max(0.0, _finite_number(request.get("ssd_share")) or 0.0) if spill else 0.0
         # Two terminal cells per expert: its tier letter and an activity/intensity marker.
-        # Unlike the browser's SVG, a terminal cannot draw hexagons; keep the information dense
-        # and let the grid grow with the available width instead of imposing a small fixed map.
+        # A terminal cannot draw the browser's SVG hexagons, but it can keep the same bounded,
+        # rectangular column: cap the width, leave margins, and center the grid below.
         max_rows = max(1, int(max_rows))
-        cols = max(2, (w - self.GUT - 3) // 2)
+        cols = min(EXPERT_MAX_COLS, max(2, (w - 2 * (self.GUT + 3)) // 2))
 
         if dense:
             title = "Weights"
@@ -2158,6 +2159,7 @@ class Tui:
             cells = [(tier, None, 0.0) for tier in split if tier is not None]
             note = f"{fallback_note} (1/{count})"
 
+        map_left = max(self.GUT + 3, (w - cols * 2) // 2)
         lines = [self._section(w, title, headline)]
         if details:
             lines.extend(self._wrapped(w, " · ".join(details), "dim", 3))
@@ -2180,7 +2182,7 @@ class Tui:
                 else:
                     marker = MARKS[f"expert{level}"] if has_map else MARKS["full"]
                     segments.append((marker, style))
-            lines.append(self._row(w, [(" " * (self.GUT + 3), "text")] + segments))
+            lines.append(self._row(w, [(" " * map_left, "text")] + segments))
         lines.extend(self._wrapped(w, note, "dim", 3))
         return lines
 

@@ -92,7 +92,8 @@ The screen is built around what a run needs. The Main page carries the three dec
 which model, at what context, with how many requests in parallel -- each one a row that Left/Right changes and Enter
 lists or types -- then the managed server's expert/weight map and its Start and Stop, with the state below. The map
 follows the server's `/metrics`; while the server is stopped or has not produced metrics yet, the row says so. Its
-preview grows with the terminal and pairs each tier letter with a recent-lookup intensity glyph. **e** opens a
+preview grows with the terminal in height, stays a centered rectangular column with margins, and pairs each tier
+letter with a recent-lookup intensity glyph. **e** opens a
 full-screen map for larger terminals; **e** again or **Esc** returns to the compact view. The model row flips through
 the registered models. Its list also offers **Detect models in a folder** and **Point at a model file**, so an
 explicit pack path remains available; the context steps through the sizes the docs name and types any token count;

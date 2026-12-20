@@ -22,6 +22,7 @@ Keys (also on the help page, ?):
   s / x          start / stop the server, from any page
   PgUp / PgDn    move a page at a time    Esc          close, cancel, clear
   q              quit (the panel and its server stay on)     ?   this help
+  Main page:     e full-screen expert map; Esc returns to the compact view
   Settings page: p/S/d profiles, M/R/F registered models, D detect folder, E/e engines, i/o import/export, m port
   Logs page:     Up/Down scroll; following resumes when the scrolling stops, f toggles
 
@@ -83,7 +84,7 @@ PROFILE_NEW = "New settings (not saved)"
 # them: the rank says what leaves first, and the page's own actions are what a narrow screen gives up.
 PAGE_KEYS = {
     "main": [("Up/Down move", 6), ("Enter act", 6), ("Left/Right change", 5), ("s start", 5), ("x stop", 5),
-             ("Tab pages", 4), ("? help", 4), ("q quit", 3)],
+             ("e full map", 4), ("Tab pages", 4), ("? help", 4), ("q quit", 3)],
     "settings": [("Up/Down move", 6), ("Enter edit", 6), ("p/S/d profiles", 5), ("M/R/F models", 5),
                  ("D detect", 4), ("E/e engines", 5), ("s start", 5), ("x stop", 5),
                  ("Left/Right cycle", 4), ("i/o import/export", 3), ("m port", 3), ("? help", 4)],
@@ -108,6 +109,7 @@ HELP = [
     ("m", "Settings: move the panel's port"),
     ("w", "the endpoint"),
     ("f", "Logs: the log follows again"),
+    ("e", "Main: full-screen expert map; Esc returns"),
 ]
 
 
@@ -142,10 +144,12 @@ IDX_OF = {name: entry[2] for name, entry in PALETTE.items()}
 # plain ASCII instead, so nothing is ever drawn as a question mark.
 MARKS_UNI = {"rule": "─", "vbar": "│", "tl": "┌", "tr": "┐", "bl": "└", "br": "┘", "bar": "│",
              "dot": "●", "ring": "○", "full": "█", "empty": "░", "ok": "●", "warn": "▲", "err": "×",
-             "down": "↓", "up": "↑", "left": "←", "right": "→", "dash": "—", "mark": "■", "sep": "·"}
+             "down": "↓", "up": "↑", "left": "←", "right": "→", "dash": "—", "mark": "■", "sep": "·",
+             "expert0": "░", "expert1": "▒", "expert2": "▓", "expert3": "█"}
 MARKS_ASCII = {"rule": "-", "vbar": "|", "tl": "+", "tr": "+", "bl": "+", "br": "+", "bar": ">",
                "dot": "*", "ring": "o", "full": "#", "empty": ".", "ok": "*", "warn": "!", "err": "x",
-               "down": "v", "up": "^", "left": "<", "right": ">", "dash": "--", "mark": "#", "sep": "."}
+               "down": "v", "up": "^", "left": "<", "right": ">", "dash": "--", "mark": "#", "sep": ".",
+               "expert0": ".", "expert1": ":", "expert2": "+", "expert3": "#"}
 
 
 def _marks() -> dict:
@@ -348,6 +352,23 @@ def _expert_sample_indices(size: int, count: int) -> list[int]:
     return [((2 * i + 1) * size) // (2 * count) for i in range(count)]
 
 
+def _expert_intensity(value) -> int:
+    """The browser's recent-lookup brightness, quantized to four terminal glyphs.
+
+    The engine reports lookups in its sampling window.  Keep the same exponential response as the
+    browser (0.3 + 0.7 * (1 - exp(-v / 8))) rather than treating every nonzero count as equally hot.
+    """
+    recent = max(0.0, _finite_number(value) or 0.0)
+    opacity = .3 + .7 * (1 - math.exp(-recent / 8))
+    if opacity >= .75:
+        return 3
+    if opacity >= .60:
+        return 2
+    if opacity >= .45:
+        return 1
+    return 0
+
+
 def _expert_split(tier_ids: list[int], shares: list, count: int) -> list[int | None]:
     """Allocate cells by largest remainder; None means that no split was reported."""
     weights = [max(0.0, _finite_number(share) or 0.0) for share in shares]
@@ -402,6 +423,7 @@ class Tui:
         self.follow = True
         self._log_scroll_at = 0.0                 # the last scroll key's moment; following resumes after it
         self.page = "main"
+        self.expert_full = False                  # Main's e key: use the content area for the whole map
         self.focus: dict[str, int] = {p: 0 for p in PAGES}
         self.overlay: dict | None = None          # the open picker/confirm/help, or None
         self.input_mode: dict | None = None       # the open text edit: title, text, pos, on_done
@@ -1388,6 +1410,8 @@ class Tui:
         The main page's rows are its five; the settings page lists every field but the main page's three,
         with the group titles between them and the imported file's kept keys last."""
         page = page or self.page
+        if page == "main" and self.expert_full:
+            return []
         if page == "main":
             return [("row", name) for name in MAIN_ROWS]
         if page == "logs":
@@ -1424,6 +1448,7 @@ class Tui:
         if name not in PAGES:
             return
         self.page = name
+        self.expert_full = False
         self.overlay = None
         self.input_mode = None
         self.scroll[name] = 0
@@ -1440,6 +1465,10 @@ class Tui:
         if self.overlay is not None:
             return self._overlay_key(sym)
         if sym == "esc":
+            if self.page == "main" and self.expert_full:
+                self.expert_full = False
+                self.scroll["main"] = 0
+                return
             if self.message:
                 self.message = None
             elif self.port_warning and not self.port_warn_dismissed:
@@ -1470,6 +1499,8 @@ class Tui:
             if self.page == "logs":
                 self._log_pause()
                 self.log_scroll = max(0, self.log_scroll + delta * max(1, self._content_h))
+            elif self.page == "main" and self.expert_full:
+                self.scroll["main"] = max(0, self.scroll["main"] + delta * max(1, self._content_h // 2))
             else:
                 self._move_focus(delta)
             return
@@ -1495,7 +1526,18 @@ class Tui:
     def _main_key(self, sym: str) -> None:
         """The main page: Up/Down move between the rows, Enter acts on the focused one, and Left/Right
         change what the row holds -- the model flips through the registry, the context and the parallel
-        requests step, and the server's two buttons only act."""
+        requests step, and the server's two buttons only act.  e opens the map full-screen."""
+        if self.expert_full:
+            if sym == "e":
+                self.expert_full = False
+                self.scroll["main"] = 0
+            elif sym in ("up", "down"):
+                self.scroll["main"] = max(0, self.scroll["main"] + (-1 if sym == "up" else 1))
+            return
+        if sym == "e":
+            self.expert_full = True
+            self.scroll["main"] = 0
+            return
         if sym in ("up", "down"):
             return self._move_focus(-1 if sym == "up" else 1)
         rows = self._focus_rows()
@@ -1945,7 +1987,10 @@ class Tui:
     def _hint_line(self, w: int) -> list:
         """The bottom line: the keys the screen answers to, always -- a field's own words sit under the
         field, where the page puts them, so the keys never give up their place."""
-        keys = PAGE_KEYS.get(self.page, [])
+        if self.page == "main" and self.expert_full:
+            keys = [("e compact", 5), ("Esc Main", 5), ("s start", 4), ("x stop", 4), ("? help", 4)]
+        else:
+            keys = PAGE_KEYS.get(self.page, [])
         return self._row(w, [(" " * self.GUT, "text")] + self._fit_groups(
             w - self.GUT - 1, [[(text, "dim")] for text, _ in keys], [rank for _text, rank in keys], "  "))
 
@@ -2011,7 +2056,7 @@ class Tui:
     def _blank(self) -> list:
         return []
 
-    def _expert_content(self, w: int) -> list:
+    def _expert_content(self, w: int, max_rows: int = 6) -> list:
         """The web console's expert/weight map, reduced to terminal cells.
 
         The server already samples the map and decays its recent-lookup counts. We only choose a
@@ -2040,8 +2085,11 @@ class Tui:
         hit = 1.0 if resident else _finite_number(request.get("hit_rate"))
         peer = max(0.0, _finite_number(request.get("pcie_share")) or 0.0)
         ssd_share = max(0.0, _finite_number(request.get("ssd_share")) or 0.0) if spill else 0.0
-        # Two terminal cells per expert: its tier letter and an activity marker.
-        cols = min(16, max(4, (w - self.GUT - 4) // 2))
+        # Two terminal cells per expert: its tier letter and an activity/intensity marker.
+        # Unlike the browser's SVG, a terminal cannot draw hexagons; keep the information dense
+        # and let the grid grow with the available width instead of imposing a small fixed map.
+        max_rows = max(1, int(max_rows))
+        cols = max(2, (w - self.GUT - 3) // 2)
 
         if dense:
             title = "Weights"
@@ -2069,7 +2117,8 @@ class Tui:
             if spill:
                 tier_ids.append(3)
                 shares.append(ssd_share)
-            headline = f"{(hit or 0.0) * 100:.1f}% VRAM" if hit is not None else title
+            vram_share = (hit or 0.0) * (1.0 - peer)
+            headline = f"{vram_share * 100:.1f}% VRAM" if hit is not None else title
             details = []
             if hit is not None:
                 details.extend([f"Over PCIe {peer * 100:.1f}%", f"CPU {cpu * 100:.1f}%"])
@@ -2093,7 +2142,8 @@ class Tui:
             routed = ([max(0.0, _finite_number(value) or 0.0) for value in raw_routed]
                       if isinstance(raw_routed, list) and len(raw_routed) == len(tiers) else [0.0] * len(tiers))
             cols = min(cols, len(tiers))
-            rows = min(6, max(1, (len(tiers) + cols - 1) // cols))
+            natural_rows = max(1, (len(tiers) + cols - 1) // cols)
+            rows = min(max_rows, natural_rows)
             count = min(len(tiers), cols * rows)
             indices = _expert_sample_indices(len(tiers), count)
             cells = [(tiers[i], recent[i], routed[i]) for i in indices]
@@ -2101,7 +2151,7 @@ class Tui:
             if count < len(tiers):
                 note += f" · showing {count:,}"
         else:
-            count = min(64, cols * 6)
+            count = min(640, cols * max_rows)
             split = _expert_split(tier_ids, shares, count)
             if all(tier is None for tier in split):
                 return [self._section(w, title), self._row(w, self._indented("no location data yet", "dim", 1))]
@@ -2113,19 +2163,23 @@ class Tui:
             lines.extend(self._wrapped(w, " · ".join(details), "dim", 3))
         legend = "V VRAM · P peer · R RAM · S SSD"
         if has_map:
-            legend += " · * recent · ! RAM/SSD read"
+            legend += " · bright: recent · ! RAM/SSD read"
         lines.extend(self._wrapped(w, legend, "dim", 3))
         for start in range(0, len(cells), cols):
             segments = []
             for tier, recent_value, routed_value in cells[start:start + cols]:
                 letter = EXPERT_LETTERS[tier]
-                hot = recent_value is not None and recent_value > 0.0
                 miss = tier >= 2 and routed_value > 0
-                marker = "!" if miss else ("*" if hot else " ")
-                style = f"expert-{EXPERT_STYLES[tier]}" + ("-recent" if hot else "")
+                level = _expert_intensity(recent_value) if has_map else 3
+                style = f"expert-{EXPERT_STYLES[tier]}" + ("-recent" if level >= 2 else "")
+                # The letter always retains the tier even when the activity marker changes style.
+                # A miss is an accent '!', not a loss of the expert's location colour.
+                segments.append((letter, style))
                 if miss:
-                    style = "expert-miss"
-                segments.append((letter + marker, style))
+                    segments.append(("!", "expert-miss"))
+                else:
+                    marker = MARKS[f"expert{level}"] if has_map else MARKS["full"]
+                    segments.append((marker, style))
             lines.append(self._row(w, [(" " * (self.GUT + 3), "text")] + segments))
         lines.extend(self._wrapped(w, note, "dim", 3))
         return lines
@@ -2137,6 +2191,16 @@ class Tui:
         the note and the state. The focus bar stands beside the focused row's label."""
         built: list = []
         self._line_of, self._line_of_page = {}, self.page
+        if self.expert_full:
+            # The full view spends the content area on the map, not on the three form rows.  It has
+            # its own scrolling because Up/Down and PgUp/PgDn still belong to the map in this mode.
+            expert = self._expert_content(w, max_rows=max(1, h - 6))
+            if not expert:
+                expert = [self._section(w, "Experts"),
+                          self._row(w, self._indented("server metrics are not available while stopped", "dim", 1))]
+            built = [self._row(w, self._indented("Full screen · e compact · Esc Main", "dim", 1))]
+            built.extend(expert)
+            return self._window(w, h, built)
         v = self.values
         info = self.model_info or {}
         running = self.state.get("state", "stopped") in RUNNING_STATES
@@ -2215,7 +2279,11 @@ class Tui:
         built.append(self._blank())
 
         # --- the managed server's expert/weight map, when it has metrics to show
-        expert = self._expert_content(w)
+        # Keep the map headings, note and blank, Start and Stop, and the state row in reserve.  The
+        # decisions above may already include a path or chips, so use their actual height rather
+        # than assuming an empty form; a tall screen still keeps a compact preview.
+        map_reserve = 8
+        expert = self._expert_content(w, max_rows=max(1, min(16, h - len(built) - map_reserve)))
         if expert:
             built.extend(expert)
             built.append(self._blank())

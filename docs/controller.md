@@ -91,7 +91,9 @@ names the address to look for or start, as it does for the window.
 The screen is built around what a run needs. The Main page carries the three decisions and the run's expert map:
 which model, at what context, with how many requests in parallel -- each one a row that Left/Right changes and Enter
 lists or types -- then the managed server's expert/weight map and its Start and Stop, with the state below. The map
-follows the server's `/metrics`; while the server is stopped or has not produced metrics yet, the row says so. The model row flips through
+follows the server's `/metrics`; while the server is stopped or has not produced metrics yet, the row says so. Its
+preview grows with the terminal and pairs each tier letter with a recent-lookup intensity glyph. **e** opens a
+full-screen map for larger terminals; **e** again or **Esc** returns to the compact view. The model row flips through
 the registered models. Its list also offers **Detect models in a folder** and **Point at a model file**, so an
 explicit pack path remains available; the context steps through the sizes the docs name and types any token count;
 the parallel requests step within Basalt's own 1..64. Each row says the model's own default beside the value when
@@ -109,8 +111,8 @@ model engine immediately; **R** also saves it in the registered model. The Logs 
 a terminal: scrolling back pauses it, and it follows the newest line again a moment after the last scroll; f toggles
 following. `?` lists the keys; in short: Tab and 1-3 move between the pages, Up/Down move over the rows, Enter acts on
 the focused row, Left/Right flip the model, step the context and the parallel requests and cycle a select's options,
-s and x start and stop the server from any page, PgUp/PgDn move a page at a time, Esc closes, cancels or clears, and q
-quits. On the Settings page, p/S/d pick, save and delete a profile, M/R/F pick, register and forget a registered model,
+s and x start and stop the server from any page, PgUp/PgDn move a page at a time, Esc closes, cancels, clears or
+leaves the full-screen map, and q quits. On the Settings page, p/S/d pick, save and delete a profile, M/R/F pick, register and forget a registered model,
 i/o import and export a config file, and m moves the panel's port. Folder detection scans the named folder's immediate
 `.basalt` files, reads their headers, and registers new packs using the current form as their settings template.
 Existing pack paths are left untouched,

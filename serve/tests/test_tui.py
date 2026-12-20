@@ -424,16 +424,38 @@ class MainPage(unittest.TestCase):
         self.assertIn("CPU 11.0%", text)
         self.assertIn("8 of 8 experts sampled", text)
         self.assertIn("V VRAM", text)
-        self.assertIn("V*", text)
-        self.assertIn("R!", text)
+        self.assertIn("V▒", text)                 # recent 4: the browser's mid-brightness band
+        self.assertIn("R!", text)                 # the tier letter and the miss marker keep separate styles
 
     def test_the_expert_map_has_a_lookup_split_before_the_sample_arrives(self):
         self.t.state = {"state": "ready"}
         self.t.server_metrics = {"engine": {}, "experts_map": None,
                                  "requests": [{"hit_rate": 0.75, "pcie_share": 0.1}]}
         text = frame_text(self.t, 100, 50)
-        self.assertIn("75.0% VRAM", text)
-        self.assertIn("1/64", text)
+        self.assertIn("67.5% VRAM", text)          # 75% hits, less the 10% peer share
+        self.assertIn("1/640", text)
+
+    def test_expert_intensity_uses_the_browsers_recent_lookup_curve(self):
+        self.assertEqual([dtui._expert_intensity(v) for v in (None, 0, 2, 8, 16)], [0, 0, 1, 2, 3])
+
+    def test_full_screen_expert_map_uses_the_available_sample_and_returns_with_esc(self):
+        self.t.state = {"state": "ready"}
+        self.t.server_metrics = {
+            "engine": {}, "requests": [],
+            "experts_map": {"total": 200, "tier": [0] * 200,
+                            "routed": [0] * 200, "recent": [0] * 200},
+        }
+        compact = self.t._expert_content(100, max_rows=2)
+        compact_text = "\n".join("".join(text for text, _style in line) for line in compact)
+        self.assertIn("showing 94", compact_text)
+        act(self.t, "e")
+        self.assertTrue(self.t.expert_full)
+        self.assertEqual(self.t._focus_rows(), [])
+        full_text = frame_text(self.t, 100, 50)
+        self.assertIn("Full screen", full_text)
+        self.assertNotIn("showing 94", full_text)
+        act(self.t, "esc")
+        self.assertFalse(self.t.expert_full)
 
     def test_a_dense_model_draws_weight_location_instead_of_experts(self):
         self.t.state = {"state": "ready"}

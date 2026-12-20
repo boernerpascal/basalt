@@ -10,7 +10,8 @@ does, and the contract is the window's: attaching to a panel that already runs o
 as its daemon; quitting the terminal leaves the panel and the server it started on. The model and the frame
 below are plain Python -- a test drives them without a display; only run() needs a terminal.
 
-Defaults are preserved per model: picking a registered model loads its stored config exactly -- the
+The Main page's e key opens a full-screen honeycomb expert map with Decode and Prefill speeds; e or Esc returns
+to the compact preview. Defaults are preserved per model: picking a registered model loads its stored config exactly -- the
 settings its dedicated run script uses. The terminal opens on the running server's config when one runs,
 else on the model it last opened on (remembered in the panel's data dir, tui.json), else on the first
 registered model, else on the machine's defaults.
@@ -109,7 +110,7 @@ HELP = [
     ("m", "Settings: move the panel's port"),
     ("w", "the endpoint"),
     ("f", "Logs: the log follows again"),
-    ("e", "Main: full-screen expert map; Esc returns"),
+    ("e", "Main: full-screen honeycomb map with Decode/Prefill speeds; Esc returns"),
 ]
 
 
@@ -346,6 +347,12 @@ def _finite_number(value) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _unit_share(value) -> float | None:
+    """A finite ratio in its meaningful range; malformed server values cannot draw negative or >100% shares."""
+    number = _finite_number(value)
+    return None if number is None else min(1.0, max(0.0, number))
+
+
 def _expert_sample_indices(size: int, count: int) -> list[int]:
     """Evenly spaced sample indices, including the middle of each equal stretch."""
     if size <= 0 or count <= 0:
@@ -381,7 +388,11 @@ def _request_read_rate(request: dict) -> float | None:
     read = prompt - reused
     if prompt_ms is None or prompt_ms <= 0 or read < 512:
         return None
-    rate = read / (prompt_ms / 1000)
+    try:
+        # Multiply first: prompt_ms / 1000 can underflow to zero for a positive subnormal value.
+        rate = read * 1000 / prompt_ms
+    except (OverflowError, ZeroDivisionError):
+        return None
     return rate if math.isfinite(rate) else None
 
 
@@ -451,9 +462,12 @@ def _honeycomb_grid(total: int, available_cols: int, max_rows: int) -> tuple[int
 def _expert_split(tier_ids: list[int], shares: list, count: int) -> list[int | None]:
     """Allocate cells by largest remainder; None means that no split was reported."""
     weights = [max(0.0, _finite_number(share) or 0.0) for share in shares]
-    total = sum(weights)
-    if total <= 0:
+    scale = max(weights, default=0.0)
+    if scale <= 0:
         return [None] * count
+    # Scale first: summing byte counts or other finite values can overflow even though their ratios are valid.
+    weights = [weight / scale for weight in weights]
+    total = sum(weights)
     exact = [weight / total * count for weight in weights]
     whole = [int(value) for value in exact]
     left = count - sum(whole)
@@ -2167,7 +2181,9 @@ class Tui:
         requests = metrics.get("requests") if isinstance(metrics.get("requests"), list) else []
         request = requests[0] if requests and isinstance(requests[0], dict) else {}
         host_weight = _finite_number(eng.get("host_weight_bytes"))
-        dense = host_weight is not None and host_weight > 0
+        # The browser treats the numeric field's presence as dense, including zero: a dense
+        # model can keep every weight on the GPU and report host_weight_bytes=0.
+        dense = host_weight is not None
         raw_map = metrics.get("experts_map")
         has_map = (not dense and isinstance(raw_map, dict) and isinstance(raw_map.get("tier"), list)
                    and bool(raw_map["tier"]))
@@ -2177,9 +2193,9 @@ class Tui:
         expert_total = _finite_number(eng.get("expert_total"))
         resident = (not spill and expert_slots is not None and expert_total is not None
                     and expert_total > 0 and expert_slots >= expert_total)
-        hit = 1.0 if resident else _finite_number(request.get("hit_rate"))
-        peer = max(0.0, _finite_number(request.get("pcie_share")) or 0.0)
-        ssd_share = max(0.0, _finite_number(request.get("ssd_share")) or 0.0) if spill else 0.0
+        hit = 1.0 if resident else _unit_share(request.get("hit_rate"))
+        peer = _unit_share(request.get("pcie_share")) or 0.0
+        ssd_share = (_unit_share(request.get("ssd_share")) or 0.0) if spill else 0.0
         # Two terminal cells per expert in the compact view.  The full-screen prototype uses
         # three (letter, intensity, gap) and offsets alternate rows by one terminal column.
         # A terminal cannot draw the browser's SVG hexagons, but it can keep a bounded grid.

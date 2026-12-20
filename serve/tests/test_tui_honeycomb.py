@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from desktop.api import Api
-from desktop.tui import STYLES, Tui, _cells, _honeycomb_grid, _speed_figures
+from desktop.tui import STYLES, Tui, _cells, _expert_split, _honeycomb_grid, _speed_figures
 from serve.tests.test_controller import Panel
 
 
@@ -43,6 +43,37 @@ class HoneycombMap(unittest.TestCase):
     def left_of(row: list) -> int:
         first = next(i for i, (text, _style) in enumerate(row) if text == "V")
         return sum(_cells(text) for text, _style in row[:first])
+
+    def test_expert_shares_are_clamped_and_large_weights_do_not_overflow(self):
+        self.t.server_metrics = {
+            "engine": {"expert_slots": 4, "expert_total": 8,
+                       "spill": {"experts": 2, "bytes": 1024 ** 3}},
+            "requests": [{"hit_rate": 1.2, "pcie_share": -1, "ssd_share": 2}],
+            "experts_map": None,
+        }
+        text = "\n".join(text_of(line) for line in self.t._expert_content(100, max_rows=5))
+        self.assertIn("100.0% VRAM", text)
+        self.assertIn("Over PCIe 0.0%", text)
+        self.assertIn("SSD 100.0%", text)
+        self.assertNotIn("120.0% VRAM", text)
+        self.assertEqual(_expert_split([0, 2, 3], [1e308, 1e308, 0], 4), [0, 0, 2, 2])
+
+    def test_dense_zero_host_weight_is_still_a_weights_map(self):
+        self.t.server_metrics = {
+            "engine": {"host_weight_bytes": 0, "gpu_weight_bytes": 2 * 1024 ** 3,
+                       "host_embedding_bytes": 0, "host_vision_bytes": 0},
+            "requests": [], "experts_map": None,
+        }
+        text = "\n".join(text_of(line) for line in self.t._expert_content(100, max_rows=5))
+        self.assertIn("Weights", text)
+        self.assertNotIn("no expert lookup data yet", text)
+
+    def test_tiny_prompt_duration_does_not_crash_speed_fallback(self):
+        metrics = {"live": {"state": "idle"}, "requests": [
+            {"prompt_tokens": 1000, "reused": 0, "prompt_ms": 5e-324},
+        ]}
+        figures = _speed_figures(metrics)
+        self.assertIsNone(figures["prefill"])
 
     def test_speed_figures_prefer_live_values_and_use_request_fallbacks(self):
         metrics = {

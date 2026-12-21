@@ -56,18 +56,18 @@ def panel_url(host: str, port: int) -> str:
     return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
 
 
-def start_panel(port: int, engine_bin: str | None = None):
-    """Start the panel and wait for it to say where it listens: (process, port). With a Basalt binary beside
-    this source tree that is `bin/basalt controller`; without one the panel is this source tree's own code,
-    run by this interpreter. Either way the panel is this window's daemon: it outlives the window, keeps the
-    server it started, and ends by itself once that server is stopped and nothing asks for its state for a
-    while; nothing here ties its death to this process."""
+def start_panel(port: int, engine_bin: str | None = None, *, _allow_engine: bool = True):
+    """Start the panel and wait for it to say where it listens: (process, port). With a compatible Basalt binary
+    beside this source tree that is `bin/basalt controller`; without a usable one the panel is this source
+    tree's own code, run by this interpreter. Either way the panel is this window's daemon: it outlives the
+    window, keeps the server it started, and ends by itself once that server is stopped and nothing asks for
+    its state for a while; nothing here ties its death to this process."""
     engine = ROOT / "bin" / ("basalt.exe" if os.name == "nt" else "basalt")
-    if engine.is_file():
+    if _allow_engine and engine.is_file():
         argv = [str(engine), "controller", "--port", str(port), "--daemon"]
     else:
-        # no Basalt binary beside this source tree: the panel runs from the source tree itself, and the engine
-        # it starts is --engine-bin's, or the one a past start remembered in the data dir
+        # no usable Basalt binary beside this source tree: the panel runs from the source tree itself, and the
+        # engine it starts is --engine-bin's, or the one a past start remembered in the data dir
         argv = [sys.executable, "-m", "serve.controller", "--port", str(port), "--daemon"]
     if engine_bin:
         argv += ["--engine-bin", engine_bin]
@@ -109,6 +109,11 @@ def start_panel(port: int, engine_bin: str | None = None):
             return proc, int(found.group(1))               # the reader keeps draining the pipe from here on
     proc.kill()
     proc.wait()
+    if _allow_engine and engine.is_file() and any(
+            "unknown argument: controller" in line for line in seen):
+        # A binary from another Basalt version can predate the controller subcommand. Use this source tree's
+        # panel instead of leaving the window or terminal unable to start.
+        return start_panel(port, engine_bin, _allow_engine=False)
     said = "\n".join(seen[-6:])
     raise SystemExit("the panel never started" + (f"; what it said:\n{said}" if said else
                                                   "; it said nothing (build the engine first, or pass --port "
@@ -141,6 +146,17 @@ def main():
     except ValueError:
         raise SystemExit(f"--size is WxH, like 880x640, not {a.size!r}") from None
 
+    run_tui = None
+    if a.tui and not a.web:
+        if not sys.stdin.isatty():
+            raise SystemExit("the terminal UI needs a terminal; use --web for the browser instead")
+        try:
+            import curses  # noqa: F401  the terminal UI's one dependency beyond the API client
+            from .api import Api
+            from .tui import run as run_tui
+        except ImportError as e:
+            raise SystemExit(f"the terminal UI needs curses ({e}); use --web for the browser instead") from None
+
     st = probe(f"http://127.0.0.1:{a.port}/api/state")
     if st is not None:
         chosen, url = a.port, f"http://127.0.0.1:{a.port}"          # a panel already runs: attach to it
@@ -160,14 +176,6 @@ def main():
                   "only from its Start/Stop buttons", flush=True)
             return 0                       # the panel is a daemon now: leaving here must not end it, nor its server
         if a.tui:
-            if not sys.stdin.isatty():
-                raise SystemExit("the terminal UI needs a terminal; use --web for the browser instead")
-            try:
-                import curses  # noqa: F401  the terminal UI's one dependency beyond the API client
-                from .api import Api
-                from .tui import run as run_tui
-            except ImportError as e:
-                raise SystemExit(f"the terminal UI needs curses ({e}); use --web for the browser instead") from None
             return run_tui(Api(url), chosen)
         try:
             from .api import Api

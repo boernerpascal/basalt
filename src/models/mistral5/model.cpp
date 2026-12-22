@@ -546,6 +546,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.profile_layer_lo = 0;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
+    // One card's copies decode faster than its homes: they follow layer_weights (homes are the same in every layer), a
+    // prompt borrows them rather than a reserve, and with every expert in RAM the down rows run sparse (sparse_down)
+    s.copies_first = req.gpus.mode == program::GpuMode::One;
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&

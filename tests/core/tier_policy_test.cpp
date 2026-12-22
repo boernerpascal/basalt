@@ -240,6 +240,31 @@ int main() {
         CHECK(h.main == 0 && h.ram == 384);
     }
 
+    // copies_first: copies only once the machine's room and the RAM free now both hold what the second card does not
+    {
+        Homes h = plan_homes(384, 34, 0, 384, 400, true);   // room once, not twice over: copies only
+        CHECK(h.main == 0 && h.ram == 384 && h.file == 0);
+        h = plan_homes(384, 34, 0, 384, 383, true);         // the machine's room one place short: homes
+        CHECK(h.main == 34 && h.ram == 350 && h.file == 0);
+        h = plan_homes(384, 34, 0, 383, 400, true);         // the RAM free now one place short: homes, nothing in the file
+        CHECK(h.main == 34 && h.ram == 350 && h.file == 0);
+        h = plan_homes(384, 22, 46, 330, 350, true);        // RAM short now, room once: homes, not experts in the file
+        CHECK(h.main == 22 && h.ram == 316 && h.file == 0);
+        h = plan_homes(384, 22, 46, 330, 1000, true);       // room twice over decides as without it: a short tier
+        CHECK(h.main == 0 && h.ram == 330 && h.file == 8);
+        h = plan_homes(384, 22, 46, 338, 338, true);        // a second card's homes: RAM holds the rest once
+        CHECK(h.peer == 46 && h.main == 0 && h.ram == 338 && h.file == 0);
+        h = plan_homes(384, 34, 0, 300, -1, true);          // a given tier size reads the RAM free now alone, as before
+        CHECK(h.main == 34 && h.ram == 300 && h.file == 50);
+        h = plan_homes(512, 220, 0, 512, 0, true);          // unified memory (no room for copies) keeps its homes
+        CHECK(h.main == 220 && h.ram == 292 && h.file == 0);
+        for (int cap = 0; cap <= 800; cap += 7)             // it only adds copies-only between room once and twice over
+            for (int live = 0; live <= 400; live += 13) {
+                CHECK((plan_homes(384, 34, 0, live, cap).main == 0) == (cap >= 384 + 34));
+                CHECK((plan_homes(384, 34, 0, live, cap, true).main == 0) == (cap >= 384 + 34 || (cap >= 384 && live >= 384)));
+            }
+    }
+
     // promotion budget: copies come in pieces of at most kPieceBytes
     CHECK(pieces(7'300'000) == 7);
     CHECK(pieces(kPieceBytes) == 1);

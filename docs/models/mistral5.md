@@ -76,9 +76,12 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Memory
 
-The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
-can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
-tier can give some experts a permanent home on the card.
+The projections, the head and the caches sit on the main card. The embedding stays in RAM. With every expert in RAM, the
+card caches copies of them (about 270 of 512 a layer on a 32 GB card). On one card this is the choice as soon as RAM holds
+them all (about 46 GiB of experts, so a 64 GB machine qualifies): copies decode faster than homes, since they follow how
+often each layer misses, a prompt borrows them, and the CPU's down rows read only the columns their squared ReLU leaves
+active. With less RAM, or on two cards unless RAM also holds the homes' room again, the shared expert tier gives some
+experts a permanent home on the card.
 
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.

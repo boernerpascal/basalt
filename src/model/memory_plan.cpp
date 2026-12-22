@@ -98,12 +98,13 @@ TierFit plan_tier(const TierAsk& a) {
     const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers);
     const uint64_t cap_places = whole / f.one_each_ram;
     const int ram_cap = (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
-    core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap, a.copies_first);
+    const bool copies_first = a.copies_first && !platform::kBoundHostRegistration;   // as the tier (ExpertTier::open)
+    core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap, copies_first);
     if (h.file > 0) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);
         tier_extra = core::file_cache_keep(usable, 0, true, (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
-        h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap, a.copies_first);
+        h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap, copies_first);
     }
     f.room = main_homes;
     f.main = h.main;

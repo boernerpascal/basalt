@@ -128,7 +128,8 @@ struct ExpertTierSpec {
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
     bool keep_homes = false;
     /// Copies-only as soon as RAM holds every expert (core::policy::plan_homes's `copies_first`): for a model whose copies
-    /// decode faster than its homes. False: copies-only only where RAM holds them with the homes' room again.
+    /// decode faster than its homes. False, and where host registration is bounded (platform::kBoundHostRegistration):
+    /// copies-only only where RAM holds them with the homes' room again.
     bool copies_first = false;
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.

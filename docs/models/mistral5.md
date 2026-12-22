@@ -80,8 +80,8 @@ The projections, the head and the caches sit on the main card. The embedding sta
 card caches copies of them (about 270 of 512 a layer on a 32 GB card). On one card this is the choice as soon as RAM holds
 them all (about 46 GiB of experts, so a 64 GB machine qualifies): copies decode faster than homes, since they follow how
 often each layer misses, a prompt borrows them, and the CPU's down rows read only the columns their squared ReLU leaves
-active. With less RAM, or on two cards unless RAM also holds the homes' room again, the shared expert tier gives some
-experts a permanent home on the card.
+active. With less RAM, on two cards, or on Windows (where the pin budget can hold less than every expert), the card keeps
+homes unless RAM also holds the homes' room again: the shared expert tier gives some experts a permanent home on the card.
 
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.

@@ -172,8 +172,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != dt ||
+            (gu != kTypeMxfp4 && gu != kTypeNvfp4)) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
@@ -183,6 +183,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     for (int l = 0; l < n_layers; ++l)
         if (!seen[(size_t) l]) {
             err = "experts.layout lists no experts for layer " + std::to_string(l);
+            return false;
+        }
+    if (!p.experts.empty()) g.expert_type = p.experts[0].gu_type;
+    for (const ExpertLayer& el : p.experts)
+        if (el.gu_type != g.expert_type) {
+            err = "experts.layout: layers of different formats";
             return false;
         }
     return true;

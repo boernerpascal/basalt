@@ -12,6 +12,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -27,6 +28,73 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
+namespace fp4 = basalt::prefill::fp4;
+
+namespace {
+
+size_t up256(size_t n) { return (n + 255) & ~(size_t) 255; }
+
+// NVFP4 experts in the hidden planes' room, which holds the rows of half of a layer's experts at a time (fp4::plan_halves; a row
+// chooses an expert once): H as FP4 planes, its rows' token scales, then the plan's tiles and blocks.
+struct Fp4Hidden {
+    int64_t rows;
+    size_t scales, plan, bytes;
+    Fp4Hidden(const Geometry& g, int64_t pairs)
+        : rows((pairs + 1) / 2 + pairs / g.n_used),
+          scales(up256(fp4::a4_bytes(rows, 2 * g.n_ff_exp, g.n_expert))),
+          plan(scales + up256(fp4::scale_count(rows, g.n_expert) * sizeof(float))),
+          bytes(plan + up256((size_t) 4 * (g.n_expert + 1) * sizeof(int32_t))) {}
+};
+
+// The token scales of `rows` latent rows, behind their two-term FP4 planes.
+float* latent_scales(const void* planes, int64_t rows, int latent) {
+    return reinterpret_cast<float*>(static_cast<uint8_t*>(const_cast<void*>(planes)) + up256(fp4::token_bytes(rows, 2 * latent)));
+}
+
+// expert_products of NVFP4 experts: both products on the FP4 tensor cores, their activations as two FP4 terms (about 8 bits).
+void expert_products_nvfp4(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs, const unsigned long long* dn_blobs,
+                           const void* lat, int64_t lat_rows, const int32_t* ids, int rows, int64_t max_pairs, float* out, cudaStream_t st) {
+    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+    const Fp4Hidden at(g, max_pairs);
+    uint8_t* room = static_cast<uint8_t*>(b.xq_h);
+    bk::NativeExpertLayout blob = bk::native_expert_layout(g.expert_type, g.expert_type, LT, F);
+    bk::native_expert_gateless(blob, g.clamp);
+    bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
+    int32_t *tiles = reinterpret_cast<int32_t*>(room + at.plan), *blocks = tiles + 2 * (NE + 1);
+    fp4::plan_halves(b.bounds, NE, max_pairs, tiles, blocks, st);
+    fp4::Product up;
+    up.blobs = up_blobs;
+    up.tail_off = blob.bytes - 16;
+    up.n = NE;
+    up.blocks = fp4::max_blocks(at.rows, NE);
+    up.bounds = b.bounds;
+    up.w_rows = F;
+    up.w_cols = LT;
+    up.two = true;
+    up.a4 = lat;
+    up.gs = latent_scales(lat, lat_rows, LT);
+    up.ids = b.tok;
+    up.tokens = lat_rows;
+    float* scales = reinterpret_cast<float*>(room + at.scales);
+    fp4::Product dn = up;
+    dn.blobs = dn_blobs;
+    dn.w_rows = LT;
+    dn.w_cols = F;
+    dn.a4 = room;
+    dn.gs = scales;
+    dn.ids = nullptr;
+    dn.dst = out;
+    dn.dst_ids = b.dst;
+    dn.ld_dst = LT;
+    for (int part = 0; part < 2; ++part) {
+        up.tile_off = dn.tile_off = tiles + part * (NE + 1);
+        up.blk_off = dn.blk_off = blocks + part * (NE + 1);
+        fp4::run_relu2(up, g.clamp, room, scales, st);
+        fp4::run(dn, st);
+    }
+}
+
+}  // namespace
 
 mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     mx::Product p;
@@ -143,13 +211,19 @@ void PromptPath::route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, con
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
-    return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
+    const int64_t pairs = (int64_t) rows * g.n_used;
+    const size_t experts = g.expert_type == kTypeNvfp4 ? Fp4Hidden(g, pairs).bytes : mx::act_bytes(pairs, g.n_ff_exp);
+    return std::max(experts, mx::act_bytes(rows, g.n_ff));
 }
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
                      const float* rw) {
+    if (g.expert_type == kTypeNvfp4) {
+        if (rw) throw std::runtime_error("mistral5 prompt: NVFP4 experts' rows are not weighted in the product");
+        return expert_products_nvfp4(g, b, up_blobs, dn_blobs, xq_lat, lat_rows, ids, rows, max_pairs, out, st);
+    }
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
     mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
@@ -192,7 +266,9 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 
 void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    if (m_.geo().expert_type == kTypeNvfp4)
+        fp4::quantize_tokens(lat, rows, LT, LT, route_act_, latent_scales(route_act_, rows, LT), st, /*two=*/true);
+    else mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
 }
 
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready) {

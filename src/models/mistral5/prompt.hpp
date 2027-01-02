@@ -48,7 +48,7 @@ struct PromptBuffers {
 struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 2, [n_expert + 1]
-    void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
+    void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp] (NVFP4 experts: two-term FP4 ones)
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
 };

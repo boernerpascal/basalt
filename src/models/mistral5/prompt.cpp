@@ -43,7 +43,9 @@ uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_em
 // dense product's input planes are never live together. Keep disjoint sizes for the tier budget.
 size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);
-    const size_t dense = mx::act_bytes(rows, wide), latent = mx::act_bytes(rows, g.n_latent);
+    const size_t dense = mx::act_bytes(rows, wide);
+    // (NVFP4 experts read a latent row as two FP4 terms and a scale: a little more than MXFP8's bytes)
+    const size_t latent = mx::act_bytes(rows, g.n_latent) + (g.expert_type == kTypeNvfp4 ? (size_t) rows * (g.n_latent / 8 + 4) + 256 : 0);
     const size_t bf = (size_t) rows * g.n_embd * sizeof(uint16_t);
     return share ? std::max({dense, latent, bf}) : dense + latent + bf;
 }
@@ -656,7 +658,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
+    bk::NativeExpertLayout L = bk::native_expert_layout(g.expert_type, g.expert_type, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     // A direct host KV read can stall an entire pass. Give one layer priority over the optional
     // scan buffers, before lent_copy assigns the remaining prefix to displaced experts.

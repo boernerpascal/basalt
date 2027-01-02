@@ -472,8 +472,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     // the masks are 1/32 of it) and the sparse down kernel reads them
     uint32_t* act_mask = (uint32_t*) h;
     const bool sparse_dn = ACT == Act::Relu2 && L.colmajor_down;
-    if (L.colmajor_down && (ACT != Act::Relu2 || v1 || g_old_kernels || !mxfp4_down_sparse_usable(L))) {
-        basalt::log::error("basalt", "native_expert_grouped: a column-major MXFP4 down (n_embd %lld, n_ff %lld, type %d) "
+    if (L.colmajor_down && (ACT != Act::Relu2 || v1 || g_old_kernels || !down_sparse_usable(L))) {
+        basalt::log::error("basalt", "native_expert_grouped: a column-major down (n_embd %lld, n_ff %lld, type %d) "
                            "needs the gateless sparse kernel and the default kernels", (long long) L.n_embd,
                            (long long) L.n_ff, L.d_type);
         std::exit(1);

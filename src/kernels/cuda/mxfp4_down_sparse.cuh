@@ -14,6 +14,9 @@
 // mxfp4_apply_q8_half does, summed per warp in group order and across the warps in a fixed order through shared memory:
 // no atomics, the same bits every run, and an entry's rows do not depend on the entries beside it (a group or column it
 // does not use adds an exact zero). Versus the row-major kernels the sums differ only in their FP32 order.
+//
+// NV: an NVFP4 W_down over nvfp4_permute_down_colmajor's layout. A group has a scale a row for each half of its columns, so
+// its items are listed half by half and the halves' integer sums closed apart; the finished rows take the matrix's scale.
 #pragma once
 
 #include "iq_kernels_quant.cuh"
@@ -46,8 +49,8 @@ __host__ __device__ constexpr size_t sp_red_bytes(int ch) { return (size_t) kSpW
 __host__ __device__ constexpr size_t sp_a_bytes(int ng, int ch) {
     return sp_q_bytes(ng) > sp_red_bytes(ch) ? sp_q_bytes(ng) : sp_red_bytes(ch);
 }
-__host__ __device__ constexpr size_t sp_sc_bytes(int ng, int ch) { return sp_align16((size_t) ng * 64 * ch); }
-__host__ __device__ constexpr size_t sp_smem_bytes(int ng, int ch) { return sp_a_bytes(ng, ch) + sp_sc_bytes(ng, ch); }
+__host__ __device__ constexpr size_t sp_sc_bytes(int ng, int ch, bool nv) { return sp_align16((size_t) ng * 64 * ch * (nv ? 2 : 1)); }
+__host__ __device__ constexpr size_t sp_smem_bytes(int ng, int ch, bool nv) { return sp_a_bytes(ng, ch) + sp_sc_bytes(ng, ch, nv); }
 
 __device__ __forceinline__ void sp_cp_async_4(void* smem_ptr, const void* glob_ptr) {
     ptx::cp_async_ca_4(smem_ptr, glob_ptr);
@@ -81,21 +84,22 @@ __device__ __forceinline__ void sp_decode(uint32_t w, uint32_t (&cw)[CH > 1 ? CH
 // cw1): the entry's q8_1 row is in sq, the rows' scales in ssc ([ng][64 * CH]). A window of 32 groups lists its items
 // (the columns whose code is not zero) group by group, each group's padded to a multiple of 4 with items of code 0, so
 // four items in a row share a group: their decoded columns transpose into a word a row and one dp4a a row takes all
-// four codes. acc: the warp's partial sums of the lane's rows (sp_row order).
-template<int CH>
+// four codes. acc: the warp's partial sums of the lane's rows (sp_row order). NV: four items share a half of a group.
+template<int CH, bool NV>
 __device__ __forceinline__ void sp_entry(const uint8_t* __restrict__ wd, int n_embd, int ng, int r0,
                                          const uint32_t* __restrict__ mask_row, const uint8_t* __restrict__ sq,
                                          const uint8_t* __restrict__ ssc, int cw0, int cw1, int lane,
                                          float (&acc)[2 * CH]) {
-    constexpr int R = 2 * CH, ROWS = 64 * CH, NW = CH > 1 ? CH / 2 : 1;
-    const uint32_t gbytes = (uint32_t) n_embd * 17u, col_stride = (uint32_t) (n_embd >> 1);
-    const uint8_t* colbase = wd + n_embd + (r0 >> 1) + lane * CH;
+    constexpr int R = 2 * CH, ROWS = 64 * CH, NW = CH > 1 ? CH / 2 : 1, S = NV ? 2 : 1;   // S: a group's scales a row
+    const uint32_t gbytes = (uint32_t) n_embd * (16u + S), col_stride = (uint32_t) (n_embd >> 1);
+    const uint8_t* colbase = wd + S * n_embd + (r0 >> 1) + lane * CH;
+    const auto padded = [](uint32_t mask) { return (__popc(mask) + 3) & ~3; };
     const int lo = ((lane * CH) >> 5) * 64 + ((lane * CH) & 31);
 #pragma unroll
     for (int b = 0; b < R; ++b) acc[b] = 0.0f;
     for (int wb = cw0; wb < cw1; wb += 32) {
         const uint32_t m = wb + lane < cw1 ? __ldg(mask_row + wb + lane) : 0u;
-        const int pc = (__popc(m) + 3) & ~3;   // the group's items, padded
+        const int pc = NV ? padded(m & 0xFFFFu) + padded(m >> 16) : padded(m);   // the group's items, padded
         int P = pc;                            // inclusive prefix over the window's groups
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -103,16 +107,17 @@ __device__ __forceinline__ void sp_entry(const uint8_t* __restrict__ wd, int n_e
             if (lane >= o) P += v;
         }
         const int T = __shfl_sync(0xffffffffu, P, 31);
-        int cur = -1;   // the window's group whose integer sums are open
+        int cur = -1;   // the window's group (NV: half of one) whose integer sums are open
         int isum[R];
 #pragma unroll
         for (int b = 0; b < R; ++b) isum[b] = 0;
         auto flush = [&]() {
-            const int cg = wb + cur;
+            const int cg = wb + cur / S;
             const float d = __low2float(*reinterpret_cast<const half2*>(sq + cg * kSpQ8));
 #pragma unroll
             for (int b = 0; b < R; ++b) {
-                acc[b] += (mxfp4_scale(ssc[cg * ROWS + sp_row(b, lo)]) * d) * (float) isum[b];
+                const uint8_t sc = ssc[(S * wb + cur) * ROWS + sp_row(b, lo)];
+                acc[b] += ((NV ? nvfp4_scale_dev(sc) : mxfp4_scale(sc)) * d) * (float) isum[b];
                 isum[b] = 0;
             }
         };
@@ -127,9 +132,16 @@ __device__ __forceinline__ void sp_entry(const uint8_t* __restrict__ wd, int n_e
             }
             const uint32_t mk = __shfl_sync(0xffffffffu, m, k);
             int r = t - (__shfl_sync(0xffffffffu, P, k) - __shfl_sync(0xffffffffu, pc, k));
-            const bool real = t < T && r < __popc(mk);
-            int c = 0;
+            int c = 0, half = 0;
             uint32_t x = mk;
+            if constexpr (NV) {   // the half of the item, padding included (whose c says nothing)
+                const int low = padded(mk & 0xFFFFu);
+                half = r >= low;
+                c = half * 16;
+                x = half ? mk >> 16 : mk & 0xFFFFu;
+                r -= half * low;
+            }
+            const bool real = t < T && r < __popc(x);
 #pragma unroll
             for (int s = 16; s >= 1; s >>= 1) {
                 const int cl = __popc(x & ((1u << s) - 1u));
@@ -140,8 +152,9 @@ __device__ __forceinline__ void sp_entry(const uint8_t* __restrict__ wd, int n_e
                 }
             }
             const int nb = min(32, T - base);   // a multiple of 4
-            const int k_last = __shfl_sync(0xffffffffu, k, nb - 1);
-            if (t >= T) k = k_last;   // past the items: the last group again, with codes 0
+            int part = S * k + half;   // the window's group, or its half
+            const int part_last = __shfl_sync(0xffffffffu, part, nb - 1);
+            if (t >= T) part = part_last;   // past the items: the last one again, with codes 0
             const uint32_t off = real ? (uint32_t) (wb + k) * gbytes + (uint32_t) c * col_stride : ~0u;
             const int q = real ? (int) reinterpret_cast<const int8_t*>(sq + (wb + k) * kSpQ8 + 4)[c] : 0;
             // lane 4u: the codes of items 4u .. 4u + 3 as the four bytes of one word
@@ -157,7 +170,7 @@ __device__ __forceinline__ void sp_entry(const uint8_t* __restrict__ wd, int n_e
             }
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
-                const int ku = __shfl_sync(0xffffffffu, k, 4 * u);
+                const int ku = __shfl_sync(0xffffffffu, part, 4 * u);
                 const int Qu = (int) __shfl_sync(0xffffffffu, Q, 4 * u);
                 if (ku != cur) {
                     if (cur >= 0) flush();
@@ -184,13 +197,13 @@ __device__ __forceinline__ void sp_entry(const uint8_t* __restrict__ wd, int n_e
 }
 
 // Grid (n_embd / (64 * CH), entries striding: block row y takes the call's entries y, y + gridDim.y, ...), 32 * kSpWarps
-// threads, sp_smem_bytes(n_ff / 32, CH) of dynamic shared memory.
-template<bool DEP, int CH>
+// threads, sp_smem_bytes(n_ff / 32, CH, NV) of dynamic shared memory.
+template<bool DEP, int CH, bool NV>
 __global__ void __launch_bounds__(kSpWarps * 32, kSpMinBlocks) native_down_colmajor_sparse_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst, const block_q8_1* __restrict__ hq,
     const uint32_t* __restrict__ act_mask, NativeExpertLayout L, float* __restrict__ out) {
-    constexpr int ROWS = 64 * CH, R = 2 * CH;
+    constexpr int ROWS = 64 * CH, R = 2 * CH, S = NV ? 2 : 1;
     extern __shared__ __align__(16) uint8_t sp_smem[];
     if constexpr (DEP) {
         pdl_wait();
@@ -204,7 +217,7 @@ __global__ void __launch_bounds__(kSpWarps * 32, kSpMinBlocks) native_down_colma
     uint8_t* sq = sp_smem;
     uint8_t* ssc = sp_smem + sp_a_bytes(ng, CH);
     float* sred = reinterpret_cast<float*>(sp_smem);
-    const size_t gbytes = (size_t) n_embd * 17u;
+    const size_t gbytes = (size_t) n_embd * (16u + S);
     const bool q16 = (ng & 3) == 0;   // an entry's q8_1 row is whole 16-byte words
     const int cw0 = (warp * ng) / kSpWarps, cw1 = ((warp + 1) * ng) / kSpWarps;
     const uint8_t* hqb = reinterpret_cast<const uint8_t*>(hq);
@@ -231,9 +244,9 @@ __global__ void __launch_bounds__(kSpWarps * 32, kSpMinBlocks) native_down_colma
         }
         if (g != staged) {
             constexpr int kParts = ROWS / 16;
-            for (int u = threadIdx.x; u < ng * kParts; u += kSpWarps * 32) {
-                const int cg = u / kParts, p = u - cg * kParts;
-                mxfp4_cp_async_ca_16(ssc + cg * ROWS + p * 16, wd + (size_t) cg * gbytes + r0 + p * 16);
+            for (int u = threadIdx.x; u < S * ng * kParts; u += kSpWarps * 32) {
+                const int i = u / kParts, p = u - i * kParts;   // i: a group's row of scales
+                mxfp4_cp_async_ca_16(ssc + i * ROWS + p * 16, wd + (size_t) (i / S) * gbytes + (i % S) * n_embd + r0 + p * 16);
             }
             staged = g;
         }
@@ -241,7 +254,7 @@ __global__ void __launch_bounds__(kSpWarps * 32, kSpMinBlocks) native_down_colma
         mxfp4_cp_async_wait<0>();
         __syncthreads();
         float acc[R];
-        sp_entry<CH>(wd, n_embd, ng, r0, act_mask + (size_t) e * ng, sq, ssc, cw0, cw1, lane, acc);
+        sp_entry<CH, NV>(wd, n_embd, ng, r0, act_mask + (size_t) e * ng, sq, ssc, cw0, cw1, lane, acc);
         __syncthreads();   // every warp is done with sq: its partial rows go in its place
 #pragma unroll
         for (int b = 0; b < R; ++b) sred[warp * ROWS + sp_row(b, lo)] = acc[b];
@@ -250,6 +263,7 @@ __global__ void __launch_bounds__(kSpWarps * 32, kSpMinBlocks) native_down_colma
             float sum = 0.0f;
 #pragma unroll
             for (int w = 0; w < kSpWarps; ++w) sum += sred[w * ROWS + threadIdx.x];
+            if constexpr (NV) sum *= nvfp4_tail((const void*) grp_ptr[g], L)[2];
             out[(size_t) ent_dst[e] * n_embd + r0 + threadIdx.x] = sum;
         }
         __syncthreads();
@@ -261,35 +275,36 @@ inline int sp_ch(int64_t n_embd) {
     return n_embd % 128 == 0 ? 2 : (n_embd % 64 == 0 ? 1 : 0);
 }
 
-// Whether the column-major sparse down kernel takes L: MXFP4 down rows of a gateless expert in the column-major layout,
-// n_embd a multiple of 64 and n_ff of 32, 16-byte aligned groups, the shared memory within the opt-in limit.
-inline bool mxfp4_down_sparse_usable(const NativeExpertLayout& L) {
-    if (!L.colmajor_down || L.d_type != 39 || !(L.relu2_cap > 0.0f) || L.n_embd <= 0 || L.n_ff <= 0 ||
-        L.n_embd % 64 != 0 || L.n_ff % 32 != 0 || L.down_off % 16 != 0)
+// Whether the column-major sparse down kernel takes L: MXFP4 or NVFP4 down rows of a gateless expert in the column-major
+// layout, n_embd a multiple of 64 and n_ff of 32 (NVFP4: 64), 16-byte aligned groups, the shared memory within the opt-in limit.
+inline bool down_sparse_usable(const NativeExpertLayout& L) {
+    const bool nv = L.d_type == 40;
+    if (!L.colmajor_down || (L.d_type != 39 && !nv) || !(L.relu2_cap > 0.0f) || L.n_embd <= 0 || L.n_ff <= 0 ||
+        L.n_embd % 64 != 0 || L.n_ff % (nv ? 64 : 32) != 0 || L.down_off % 16 != 0)
         return false;
     const int ch = sp_ch(L.n_embd);
-    return ch > 0 && sp_smem_bytes((int) (L.n_ff / 32), ch) <= 96 * 1024;
+    return ch > 0 && sp_smem_bytes((int) (L.n_ff / 32), ch, nv) <= 96 * 1024;
 }
 
 // The smem opt-in, once a device per kernel instance.
-template<bool DEP, int CH>
+template<bool DEP, int CH, bool NV>
 inline bool sp_opt_in(size_t smem) {
     if (smem <= 48 * 1024) return true;
-    if (cuda_launch::ensure_dynamic_smem<native_down_colmajor_sparse_kernel<DEP, CH>>(96 * 1024) != cudaSuccess) {
+    if (cuda_launch::ensure_dynamic_smem<native_down_colmajor_sparse_kernel<DEP, CH, NV>>(96 * 1024) != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
     }
     return true;
 }
 
-template<int CH>
+template<int CH, bool NV>
 inline void launch_down_sparse_ch(unsigned gy, cudaStream_t s, bool dep, const unsigned long long* grp_ptr,
                                   const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                   const block_q8_1* hq, const uint32_t* act_mask, const NativeExpertLayout& L, float* out) {
-    const size_t smem = sp_smem_bytes((int) (L.n_ff / 32), CH);
+    const size_t smem = sp_smem_bytes((int) (L.n_ff / 32), CH, NV);
     const dim3 grid((unsigned) (L.n_embd / (64 * CH)), gy);
     if (dep) {
-        if (!sp_opt_in<true, CH>(smem)) {
+        if (!sp_opt_in<true, CH, NV>(smem)) {
             basalt::log::error("basalt", "native_down_colmajor_sparse: dynamic shared memory opt-in (%zu B) failed", smem);
             std::exit(1);
         }
@@ -303,14 +318,14 @@ inline void launch_down_sparse_ch(unsigned gy, cudaStream_t s, bool dep, const u
         cfg.stream = s;
         cfg.attrs = at;
         cfg.numAttrs = 1;
-        (void) cudaLaunchKernelEx(&cfg, native_down_colmajor_sparse_kernel<true, CH>, grp_ptr, grp_start, n_groups, ent_dst,
+        (void) cudaLaunchKernelEx(&cfg, native_down_colmajor_sparse_kernel<true, CH, NV>, grp_ptr, grp_start, n_groups, ent_dst,
                                   hq, act_mask, L, out);   // an error stays for the caller's check
     } else {
-        if (!sp_opt_in<false, CH>(smem)) {
+        if (!sp_opt_in<false, CH, NV>(smem)) {
             basalt::log::error("basalt", "native_down_colmajor_sparse: dynamic shared memory opt-in (%zu B) failed", smem);
             std::exit(1);
         }
-        native_down_colmajor_sparse_kernel<false, CH><<<grid, kSpWarps * 32, smem, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq,
+        native_down_colmajor_sparse_kernel<false, CH, NV><<<grid, kSpWarps * 32, smem, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq,
                                                                                act_mask, L, out);
     }
 }
@@ -318,8 +333,12 @@ inline void launch_down_sparse_ch(unsigned gy, cudaStream_t s, bool dep, const u
 inline void launch_down_sparse(unsigned gy, cudaStream_t s, bool dep, const unsigned long long* grp_ptr,
                                const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                const block_q8_1* hq, const uint32_t* act_mask, const NativeExpertLayout& L, float* out) {
-    if (sp_ch(L.n_embd) == 2) launch_down_sparse_ch<2>(gy, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, act_mask, L, out);
-    else launch_down_sparse_ch<1>(gy, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, act_mask, L, out);
+    const auto launch = [&]<bool NV>() {
+        if (sp_ch(L.n_embd) == 2) launch_down_sparse_ch<2, NV>(gy, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, act_mask, L, out);
+        else launch_down_sparse_ch<1, NV>(gy, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, act_mask, L, out);
+    };
+    if (L.d_type == 40) launch.template operator()<true>();
+    else launch.template operator()<false>();
 }
 
 }  // namespace

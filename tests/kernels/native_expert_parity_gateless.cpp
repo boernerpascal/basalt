@@ -402,8 +402,8 @@ namespace {
 
 namespace bk = basalt::kernels;
 
-// NB gateless MXFP4 experts at GH x GF on the card twice: as packed (row-major down) and with the down rows permuted
-// into the column-major layout. Up row r's first block is -1/32 each, so a token whose first 32 values are b gets
+// NB gateless MXFP4 (`nv`: NVFP4) experts at GH x GF on the card twice: as packed (row-major down) and with the down rows
+// permuted into the column-major layout. Up row r's first block is -1/32 each, so a token whose first 32 values are b gets
 // u = -b + N(0, 1) from the rest: b sets the ReLU2 sparsity (0.9: ~82% zero, 100: all zero, -6: dense).
 struct SpExperts {
     int64_t GH = 0, GF = 0;
@@ -412,18 +412,24 @@ struct SpExperts {
     std::vector<std::vector<float>> D;   // dequantized down rows [GH][GF] per expert
     std::vector<unsigned long long> rm, cm;
     bool ok = false;
-    SpExperts(int64_t gh, int64_t gf, int nb, int nbase, int seed) : GH(gh), GF(gf) {
-        const int t39 = GGML_TYPE_MXFP4;
+    SpExperts(int64_t gh, int64_t gf, int nb, int nbase, int seed, bool nv = false) : GH(gh), GF(gf) {
+        const int type = nv ? GGML_TYPE_NVFP4 : GGML_TYPE_MXFP4;
+        const float tail[4] = {nv ? 3e-5f : 1.f, nv ? 3e-5f : 1.f, nv ? 7e-5f : 1.f, 0.f};   // NVFP4's matrix scales
         std::string err;
-        if (!cpu::native_fmt(t39, t39, GH, GF, f, err)) { std::printf("down colmajor: %s\n", err.c_str()); return; }
+        if (!cpu::native_fmt(type, type, GH, GF, f, err)) { std::printf("down colmajor: %s\n", err.c_str()); return; }
         cpu::native_fmt_gateless(f, 16.f);
-        L = bk::native_expert_layout(t39, t39, GH, GF);
+        L = bk::native_expert_layout(type, type, GH, GF);
         bk::native_expert_gateless(L, 16.f);
         Lc = L;
         Lc.colmajor_down = true;
         std::mt19937 rng(seed);
         std::normal_distribution<float> nd(0.f, 1.f);
-        const auto* tf = ggml_get_type_traits((ggml_type) t39);
+        const auto* tf = ggml_get_type_traits((ggml_type) type);
+        const auto round = [&](float* w, uint8_t* dst, int64_t n, float scale) {
+            for (int64_t i = 0; i < n; ++i) w[i] /= scale;
+            if (nv) ggml_quantize_chunk((ggml_type) type, w, dst, 0, 1, n);
+            else tf->from_float_ref(w, dst, n);
+        };
         std::vector<float> row((size_t) std::max(GH, GF));
         const float su = 1.0f / std::sqrt((float) (GH - 32));
         for (int b = 0; b < nb; ++b) {
@@ -437,20 +443,23 @@ struct SpExperts {
             std::vector<uint8_t> blob(f.bytes, 0);
             for (int64_t r = 0; r < GF; ++r) {
                 for (int64_t i = 0; i < GH; ++i) row[i] = i < 32 ? -1.0f / 32 : su * nd(rng);
-                tf->from_float_ref(row.data(), blob.data() + r * f.up_row, GH);
+                round(row.data(), blob.data() + r * f.up_row, GH, tail[1]);
             }
+            if (nv) std::memcpy(blob.data() + f.bytes - sizeof tail, tail, sizeof tail);
             D.emplace_back((size_t) GH * GF);
             for (int64_t r = 0; r < GH; ++r) {
                 for (int64_t i = 0; i < GF; ++i) row[i] = 0.02f * nd(rng);
-                tf->from_float_ref(row.data(), blob.data() + f.down_off + r * f.d_row, GF);
-                tf->to_float(blob.data() + f.down_off + r * f.d_row, D.back().data() + r * GF, GF);
+                round(row.data(), blob.data() + f.down_off + r * f.d_row, GF, tail[2]);
+                float* d = D.back().data() + r * GF;
+                tf->to_float(blob.data() + f.down_off + r * f.d_row, d, GF);
+                for (int64_t i = 0; i < GF; ++i) d[i] *= tail[2];
             }
             std::vector<uint8_t> blob_c = blob;
-            const std::vector<uint8_t> dc = permute_down_colmajor_ref(blob.data() + f.down_off, (int) GH, (int) GF);
+            const std::vector<uint8_t> dc = permute_down_colmajor_ref(blob.data() + f.down_off, (int) GH, (int) GF, nv);
             std::memcpy(blob_c.data() + f.down_off, dc.data(), dc.size());
             if (b == 0 && cpu::mxfp4_sparse_down_fits((int) GH, (int) GF)) {   // the CPU tier's permute
                 std::vector<uint8_t> cpu_c(blob.begin() + (long) f.down_off, blob.begin() + (long) f.down_off + (long) dc.size());
-                cpu::mxfp4_permute_down_colmajor(cpu_c.data(), (int) GH, (int) GF);
+                (nv ? cpu::nvfp4_permute_down_colmajor : cpu::mxfp4_permute_down_colmajor)(cpu_c.data(), (int) GH, (int) GF);
                 if (cpu_c != dc) { std::printf("down colmajor: the test's permute and the CPU tier's disagree\n"); return; }
             }
             for (int k = b; k < nb; k += nbase) {
@@ -566,10 +575,10 @@ std::vector<float> sp_tokens(int ntok, int64_t GH, const std::vector<float>& bia
 // The column-major sparse W_down against the row-major down kernels at 768 x 4096 (--down-sparse): us a call (the down
 // alone, and gate/up + ReLU2 + down) over 64 rotating cold experts, tokens at ~82% ReLU2 zeros, for a decode window's
 // shapes: G groups of n entries.
-int bench_down_sparse(cudaStream_t s) {
+int bench_down_sparse(cudaStream_t s, bool nv) {
     constexpr int64_t GH = 768, GF = 4096;
     constexpr int NB = 64, NCALL = 16, kTok = 64;
-    SpExperts X(GH, GF, NB, 4, 31);
+    SpExperts X(GH, GF, NB, 4, 31, nv);
     if (!X.ok) return 1;
     int failures = 0;
     struct Case { const char* name; std::vector<int> n; };
@@ -583,9 +592,10 @@ int bench_down_sparse(cudaStream_t s) {
     const int64_t cap_g = 24, cap_e = 96;
     SpCall C(GH, GF, cap_g * NCALL, cap_e, kTok);
     C.tokens(sp_tokens(kTok, GH, {0.9f}, 5), s);
-    std::printf("gateless mxfp4 768x4096 W_down, row-major vs column-major sparse, us a call (cold experts; codes nonzero: "
+    std::printf("gateless %s 768x4096 W_down, row-major vs column-major sparse, us a call (cold experts; codes nonzero: "
                 "measured over the call's entries)\n"
-                "  case                          | nonzero | down: row-major  sparse  speedup | all: row-major  sparse  speedup\n");
+                "  case                          | nonzero | down: row-major  sparse  speedup | all: row-major  sparse  speedup\n",
+                nv ? "nvfp4" : "mxfp4");
     for (const Case& c : cases) {
         const int G = (int) c.n.size();
         std::vector<int32_t> tok;

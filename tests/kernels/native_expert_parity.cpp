@@ -55,11 +55,11 @@ int main(int argc, char** argv) {
     } else if (mode == "--gateless") {
         failures += check_gateless(gpu(), GGML_TYPE_MXFP4);
         failures += check_gateless(gpu(), GGML_TYPE_NVFP4);
-        failures += check_down_colmajor(gpu());
+        failures += check_down_colmajor(gpu(), false) + check_down_colmajor(gpu(), true);
         for (int i = 2; i < argc; ++i)
-            if (std::string(argv[i]) == "--down-sparse") failures += bench_down_sparse(gpu());
+            if (std::string(argv[i]) == "--down-sparse") failures += bench_down_sparse(gpu(), false) + bench_down_sparse(gpu(), true);
     } else if (mode == "--down-sparse") {
-        failures += bench_down_sparse(gpu());
+        failures += bench_down_sparse(gpu(), false) + bench_down_sparse(gpu(), true);
     } else if (mode == "--gu") {
         failures += bench_gu(gpu());
     } else if (mode == "--lead-peer") {

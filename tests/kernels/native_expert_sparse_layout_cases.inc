@@ -135,11 +135,12 @@ int check_down_sectors(const SpExperts& X, cudaStream_t s) {
 // colmajor_down against the row-major kernels and an FP64 product of the same q8_1 rows: the full grouped call over
 // G = 1, 12, 24, 35 groups of 1..12 entries, sparse, all-zero, dense and mixed tokens, chained (PDL) and plain, eager and
 // through a CUDA graph; then the down kernel alone on crafted rows (one active column at 0, 31, the last).
-int check_down_colmajor(cudaStream_t s) {
+int check_down_colmajor(cudaStream_t s, bool nv) {
     int failures = 0;
+    const char* type = nv ? "nvfp4" : "mxfp4";
     const int nlist[] = {1, 2, 3, 4, 5, 8, 12};
     for (const auto& [GH, GF] : {std::pair<int64_t, int64_t>{768, 4096}, {192, 4096}}) {
-        SpExperts X(GH, GF, 8, 8, 21 + (int) GH);
+        SpExperts X(GH, GF, 8, 8, 21 + (int) GH, nv);
         if (!X.ok) return failures + 1;
         constexpr int kTok = 48;
         const int64_t cap_g = 40, cap_e = 40 * 12;
@@ -235,12 +236,12 @@ int check_down_colmajor(cudaStream_t s) {
             bk::native_grouped_set_dependents(prev);
         }
         const bool err = cudaGetLastError() != cudaSuccess;
-        std::printf("down colmajor %lldx%lld: max abs vs row-major (largest output) by kind: sparse %.2e (%.3g), zero %.2e, "
-                    "dense %.2e (%.3g), mixed %.2e (%.3g)\n", (long long) GH, (long long) GF, kind_abs[0], kind_max[0],
+        std::printf("down colmajor %s %lldx%lld: max abs vs row-major (largest output) by kind: sparse %.2e (%.3g), zero %.2e, "
+                    "dense %.2e (%.3g), mixed %.2e (%.3g)\n", type, (long long) GH, (long long) GF, kind_abs[0], kind_max[0],
                     kind_abs[1], kind_abs[2], kind_max[2], kind_abs[3], kind_max[3]);
-        std::printf("down colmajor %lldx%lld: vs row-major max abs %.2e (%.2e of the largest output), vs FP64 %.2e; codes "
+        std::printf("down colmajor %s %lldx%lld: vs row-major max abs %.2e (%.2e of the largest output), vs FP64 %.2e; codes "
                     "nonzero %.1f%%; q8_1 rows %s; all-zero rows %s; reruns %s; chained = plain %s; alone %s; graph %s\n",
-                    (long long) GH, (long long) GF, worst_abs, worst_rel, worst_ref, 100.0 * dens_sum / std::max(dens_n, 1),
+                    type, (long long) GH, (long long) GF, worst_abs, worst_rel, worst_ref, 100.0 * dens_sum / std::max(dens_n, 1),
                     hq_ok ? "equal" : "DIFFER", zero_ok ? "exactly 0" : "NOT ZERO", det_ok ? "bitwise equal" : "DIFFER",
                     chain_ok ? "bitwise" : "DIFFER", alone_ok ? "bitwise equal" : "DIFFER", bits_ok ? "bitwise equal" : "DIFFER");
         if (worst_rel > 1e-5 || worst_ref > 1e-5 || !hq_ok || !zero_ok || !det_ok || !chain_ok || !alone_ok || !bits_ok || err)
@@ -291,16 +292,17 @@ int check_down_colmajor(cudaStream_t s) {
                         worst = std::max(worst, std::fabs(gv - a[(size_t) e * GH + i]));
                         worst_r = std::max(worst_r, std::fabs(gv - r[i]));
                         if (col == -1 && gv != 0.0) single_ok = false;
-                        if (col >= 0 && gv != (float) r[i]) single_ok = false;   // one product: exact
+                        // one product: exact (an NVFP4 matrix's scale is no power of two: to rounding)
+                        if (col >= 0 && (nv ? std::fabs(gv - r[i]) > 3e-7 * std::fabs(r[i]) : gv != (float) r[i])) single_ok = false;
                     }
                 }
             }
-            std::printf("down colmajor %lldx%lld alone on crafted rows (one column at 0, 31, %lld; none; random 18%%): max abs "
-                        "%.2e vs row-major, %.2e vs FP64; one column and none %s\n", (long long) GH, (long long) GF,
+            std::printf("down colmajor %s %lldx%lld alone on crafted rows (one column at 0, 31, %lld; none; random 18%%): max abs "
+                        "%.2e vs row-major, %.2e vs FP64; one column and none %s\n", type, (long long) GH, (long long) GF,
                         (long long) GF - 1, worst, worst_r, single_ok ? "exact" : "NOT EXACT");
             if (worst > 1e-5 || worst_r > 1e-5 || !single_ok || cudaGetLastError() != cudaSuccess) ++failures;
         }
-        if (GH == 768) failures += check_down_sectors(X, s);
+        if (GH == 768 && !nv) failures += check_down_sectors(X, s);
     }
     return failures;
 }

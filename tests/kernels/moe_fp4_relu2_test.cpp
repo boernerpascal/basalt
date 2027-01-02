@@ -3,9 +3,11 @@
 //
 //     build/moe_fp4_relu2_test [--bench]
 //
+// The down product reads the matrices as rows and column by column (kernels::cpu::nvfp4_permute_down_colmajor): the same bits.
 // Experts of 0, 1, 63, 64, 65, 129 and 300 rows (empty ones, one and two tiles, whole and part blocks) in plan_halves' two parts,
 // rows gathered by token and scattered to another order. The activations are two FP4 terms, so the outputs are close, not equal; a wrong column, row, scale or
 // expert is not close. Nothing may be written past the planes, the scales or the output.
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 
 #include <cuda_runtime.h>
@@ -120,12 +122,26 @@ void test(int latent, int ff, const std::vector<int>& counts, cudaStream_t st) {
     fp4::Product q = p;
     q.blobs = d_down, q.w_rows = latent, q.w_cols = ff, q.a4 = d_h, q.gs = d_gsh, q.ids = nullptr, q.dst = d_out, q.dst_ids = d_dst;
     q.ld_dst = latent;
+    std::vector<unsigned long long> cm_at;
+    for (const auto& b : blob) {
+        std::vector<uint8_t> c = b;
+        basalt::kernels::cpu::nvfp4_permute_down_colmajor(c.data() + down_off, latent, ff);
+        own.push_back(dev(c));
+        cm_at.push_back((unsigned long long) own.back() + down_off);
+    }
+    auto* d_cm = dev(cm_at);
+    float* d_out_cm = dev(oroom);
+    fp4::Product c = q;
+    c.blobs = d_cm, c.dst = d_out_cm, c.colmajor = true;
     for (int part = 0; part < 2; ++part) {
-        p.tile_off = q.tile_off = d_tile + part * (n + 1), p.blk_off = q.blk_off = d_blk + part * (n + 1);
+        p.tile_off = q.tile_off = c.tile_off = d_tile + part * (n + 1), p.blk_off = q.blk_off = c.blk_off = d_blk + part * (n + 1);
         fp4::run_relu2(p, kCap, d_h, d_gsh, st);
         fp4::run(q, st);
+        fp4::run(c, st);
     }
     ck(cudaStreamSynchronize(st), "products");
+    expect(host(d_out_cm, oroom.size()) == host(d_out, oroom.size()), "the column-major down product's bits");
+    cudaFree(d_cm), cudaFree(d_out_cm);
     const auto out = host(d_out, oroom.size());
     const auto hg = host(d_h + planes, guard);
     const auto sg = host(d_gsh + scales, 64);
@@ -230,9 +246,24 @@ void bench(cudaStream_t st) {
         for (int k = 0; k < 5; ++k) cudaEventElapsedTime(&ms[k], ev[k], ev[k + 1]);
         best[0] = std::min(best[0], ms[0]), best[1] = std::min(best[1], ms[1] + ms[3]), best[2] = std::min(best[2], ms[2] + ms[4]);
     }
+    q.colmajor = true;   // (the bytes read as the other layout: the time does not depend on them)
+    float cm_ms = 1e9f;
+    for (int i = 0; i < 6; ++i) {
+        cudaEventRecord(ev[0], st);
+        for (int part = 0; part < 2; ++part) {
+            q.tile_off = d_tile + part * (kExperts + 1), q.blk_off = d_blk + part * (kExperts + 1);
+            fp4::run(q, st);
+        }
+        cudaEventRecord(ev[1], st);
+        ck(cudaStreamSynchronize(st), "bench");
+        float ms = 0;
+        cudaEventElapsedTime(&ms, ev[0], ev[1]);
+        cm_ms = std::min(cm_ms, ms);
+    }
     const double macs = (double) rows * kLatent * kHidden;
-    std::printf("bench %lld rows of %d experts: latent rows and plan %.3f ms, up and squared ReLU %.3f ms (%.0f TMAC/s), down %.3f ms (%.0f TMAC/s)\n",
-                (long long) rows, kExperts, best[0], best[1], macs / best[1] * 1e-9, best[2], macs / best[2] * 1e-9);
+    std::printf("bench %lld rows of %d experts: latent rows and plan %.3f ms, up and squared ReLU %.3f ms (%.0f TMAC/s), down %.3f ms (%.0f TMAC/s), "
+                "column-major %.3f ms\n",
+                (long long) rows, kExperts, best[0], best[1], macs / best[1] * 1e-9, best[2], macs / best[2] * 1e-9, cm_ms);
 }
 
 }  // namespace

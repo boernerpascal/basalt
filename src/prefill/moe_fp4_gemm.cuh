@@ -332,7 +332,49 @@ template <bool SWIGLU> __device__ __forceinline__ int b_tile_row256(int warp_n, 
     return r < 4 ? warp_n * 32 + r * 8 : 128 + warp_n * 32 + (r - 4) * 8;
 }
 
-template <bool GATHER, bool SWIGLU>
+// CM: a matrix in the column-major layout (kernels::cpu::nvfp4_permute_down_colmajor): group cg of 32 columns is at cg * (rows * 18), the
+// rows' scales of its columns 0 .. 15, those of its columns 16 .. 31, then its columns of rows / 2 bytes, byte ch * 32 + k holding row
+// ch * 64 + k's code (low nibble) and row ch * 64 + 32 + k's (high). A stage's bytes come as they are, [4 groups][32 columns][128 B] and
+// [4 groups][2][256 rows] scales, a column's eight chunks turned by its number, so a warp's reads meet different banks. cm_tile then
+// writes the block's 256 rows as rows into one tile both stages use in turn: [4 groups][256 rows][16 B] codes, the bytes an NVFP4 row has
+// of a group, and [256 rows][8 B] scales. So the product's bits are the row-major one's.
+constexpr int kCmStage = 16384 + 2048;
+constexpr int kCmTile = 2 * kCmStage;   // the tile, behind the two stages
+static_assert(kCmTile + kCmStage <= 2 * kBStage256);
+
+// Two-step butterfly: lanes m2 = 0 .. 3 (stride 4) hold four rows' bytes of four columns, and get one row's four columns each.
+__device__ __forceinline__ uint32_t cm_xpose4(uint32_t v, uint32_t sel1, uint32_t sel2) {
+    const uint32_t a = __byte_perm(v, __shfl_xor_sync(0xffffffffu, v, 4), sel1);
+    return __byte_perm(a, __shfl_xor_sync(0xffffffffu, a, 8), sel2);
+}
+// Where a row's code word `w` of a group is in its tile: a warp's writes (four rows 16 or 64 apart) and reads meet different banks.
+__device__ __forceinline__ int cm_word(int row, int w) { return ((row ^ (((row >> 4) & 1) << 2)) << 4) | ((w ^ (((row >> 6) & 1) << 1)) << 2); }
+
+// Every thread of the block takes part (warp shuffles), live warp or not.
+__device__ __forceinline__ void cm_tile(const uint8_t* raw, uint8_t* tile) {
+    const int t = threadIdx.x, gi = t >> 6, m = (t >> 2) & 15, mg = m >> 2, m2 = m & 3;
+    const int lo = m + (m & 8), out_m2 = ((m2 & 1) << 1) | (m2 >> 1);   // code byte m holds columns lo and lo + 8
+    const uint32_t sel1 = (m2 & 1) ? 0x3726u : 0x5140u, sel2 = (m2 & 2) ? 0x3276u : 0x5410u;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int part = (t & 3) + 4 * u, row0 = (part >> 1) * 64 + (part & 1) * 16 + out_m2;
+        const uint8_t* col = raw + gi * 4096 + lo * 128 + ((part ^ (lo & 7)) << 4);   // (columns lo and lo + 8 are turned alike)
+        const uint4 a = *reinterpret_cast<const uint4*>(col), b = *reinterpret_cast<const uint4*>(col + 8 * 128);
+        const uint32_t A[4] = {a.x, a.y, a.z, a.w}, B[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const uint32_t x = (A[w] & 0x0F0F0F0Fu) | ((B[w] & 0x0F0F0F0Fu) << 4), y = ((A[w] >> 4) & 0x0F0F0F0Fu) | (B[w] & 0xF0F0F0F0u);
+            *reinterpret_cast<uint32_t*>(tile + gi * 4096 + cm_word(row0 + 4 * w, mg)) = cm_xpose4(x, sel1, sel2);
+            *reinterpret_cast<uint32_t*>(tile + gi * 4096 + cm_word(row0 + 32 + 4 * w, mg)) = cm_xpose4(y, sel1, sel2);
+        }
+    }
+    uint32_t sc[2] = {0, 0};   // the row's scales of the stage's eight sub-blocks
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sc[i >> 2] |= (uint32_t) raw[16384 + i * 256 + t] << (8 * (i & 3));
+    *reinterpret_cast<uint2*>(tile + 16384 + t * 8) = make_uint2(sc[0], sc[1]);
+}
+
+template <bool GATHER, bool SWIGLU, bool CM = false>
 __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, const uint8_t* a_src, size_t tile_stride,
                                               int ntiles, const uint8_t* const* a_code, const int* a_dst,
                                               const uint8_t* a_scale, int s_dst, const uint8_t* w_src, size_t row_bytes,
@@ -355,13 +397,30 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
             }
         }
     }
-    // A row's k-tile as the 16-byte chunks that hold it (rows 4-byte aligned: five or six), eight lanes a row, coalesced
+    if constexpr (CM) {
+        static_assert(kThreads == 256 && kRows256 == 256);
+        const size_t rows = (size_t) (2 * half), gbytes = rows * 18;
+        uint8_t* raw = smem + 2 * 2 * kBlockTiles * kAStage + stage * kCmStage;
 #pragma unroll
-    for (int p = 0; p < kRows256 / (kThreads / 8); ++p) {
-        const int row = p * (kThreads / 8) + (int) (threadIdx.x >> 3), c = (int) (threadIdx.x & 7);
-        const uintptr_t src = (uintptr_t) (w_src + (size_t) b_row256<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBRowBytes);
-        const int shift = (int) (src & 15u);
-        if (c < (shift + kBRowBytes + 15) / 16) cp_async16(bs + row * kBRowStride256 + 16 * c, (const void*) (src - shift + 16 * c));
+        for (int gi = 0; gi < 4; ++gi) {
+            const int c = (int) (threadIdx.x >> 3), q = (int) (threadIdx.x & 7);
+            cp_async16(raw + gi * 4096 + c * 128 + ((q ^ (c & 7)) << 4),
+                       w_src + (size_t) (kt * 4 + gi) * gbytes + 2 * rows + (size_t) c * (rows / 2) + (size_t) rb * 128 + 16 * q);
+        }
+        if (threadIdx.x < 128) {
+            const int i = (int) (threadIdx.x >> 4), q = (int) (threadIdx.x & 15);
+            cp_async16(raw + 16384 + i * 256 + 16 * q,
+                       w_src + (size_t) (kt * 4 + i / 2) * gbytes + (size_t) (i & 1) * rows + (size_t) rb * 256 + 16 * q);
+        }
+    } else {
+        // A row's k-tile as the 16-byte chunks that hold it (rows 4-byte aligned: five or six), eight lanes a row, coalesced
+#pragma unroll
+        for (int p = 0; p < kRows256 / (kThreads / 8); ++p) {
+            const int row = p * (kThreads / 8) + (int) (threadIdx.x >> 3), c = (int) (threadIdx.x & 7);
+            const uintptr_t src = (uintptr_t) (w_src + (size_t) b_row256<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBRowBytes);
+            const int shift = (int) (src & 15u);
+            if (c < (shift + kBRowBytes + 15) / 16) cp_async16(bs + row * kBRowStride256 + 16 * c, (const void*) (src - shift + 16 * c));
+        }
     }
 }
 
@@ -408,8 +467,9 @@ __device__ __forceinline__ void relu2_planes(const GemmArgs& a, const float (&ac
     if (rb == 0 && (int) threadIdx.x < rows) a.dst[tile * kTileTokens + threadIdx.x] = gh * tail.z;
 }
 
-template <bool GATHER, bool SWIGLU, bool RELU2 = false>
+template <bool GATHER, bool SWIGLU, bool RELU2 = false, bool CM = false>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
+    static_assert(!CM || (!GATHER && !SWIGLU && !RELU2), "column-major weights: the plain product");
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
     const int rb = blockIdx.x, y = blockIdx.y;
@@ -468,20 +528,25 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                                row_bytes) & 15u);
 
     float acc[4][8][4] = {};
-    load_stage256<GATHER, SWIGLU>(0, 0, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst, w_src, row_bytes, rb,
-                                  a.half);
+    load_stage256<GATHER, SWIGLU, CM>(0, 0, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst, w_src, row_bytes, rb,
+                                      a.half);
     cp_commit();
     for (int kt = 0; kt < nkt; ++kt) {
         const bool has_next = kt + 1 < nkt;
         if (has_next) {
-            load_stage256<GATHER, SWIGLU>((kt + 1) & 1, kt + 1, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst,
-                                          w_src, row_bytes, rb, a.half);
+            load_stage256<GATHER, SWIGLU, CM>((kt + 1) & 1, kt + 1, smem, a_src, tile_stride, ntiles, a_code, a_dst, a_scale, s_dst,
+                                              w_src, row_bytes, rb, a.half);
             cp_commit();
             cp_wait<1>();
         } else {
             cp_wait<0>();
         }
         __syncthreads();
+        const uint8_t* cm = smem + 2 * 2 * kBlockTiles * kAStage + kCmTile;
+        if constexpr (CM) {
+            cm_tile(smem + 2 * 2 * kBlockTiles * kAStage + (kt & 1) * kCmStage, const_cast<uint8_t*>(cm));
+            __syncthreads();
+        }
         if (live) {
             const int stage = kt & 1;
             const uint8_t* as0 = smem + stage * 2 * kBlockTiles * kAStage + warp_m * kAStage;
@@ -493,12 +558,19 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
                     const int sr = b_tile_row256<SWIGLU>(warp_n, r) + group;
-                    // the row's k-tile sits at its source address's offset in its 16-byte chunk (a k-tile is 72 bytes)
-                    const uint8_t* p = bs + sr * kBRowStride256 + ((row_shift[r] + 8 * kt) & 15) + s * 36;
-                    b0[r] = *(const uint32_t*) (p + 4 + 4 * tig);
-                    b1[r] = *(const uint32_t*) (p + 20 + 4 * tig);
-                    unsigned v = *(const uint32_t*) p & 0x7f7f7f7fu;
-                    sb[r] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
+                    if constexpr (CM) {
+                        b0[r] = *(const uint32_t*) (cm + 2 * s * 4096 + cm_word(sr, tig));
+                        b1[r] = *(const uint32_t*) (cm + (2 * s + 1) * 4096 + cm_word(sr, tig));
+                        const unsigned v = *(const uint32_t*) (cm + 16384 + sr * 8 + 4 * s) & 0x7f7f7f7fu;
+                        sb[r] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
+                    } else {
+                        // the row's k-tile sits at its source address's offset in its 16-byte chunk (a k-tile is 72 bytes)
+                        const uint8_t* p = bs + sr * kBRowStride256 + ((row_shift[r] + 8 * kt) & 15) + s * 36;
+                        b0[r] = *(const uint32_t*) (p + 4 + 4 * tig);
+                        b1[r] = *(const uint32_t*) (p + 20 + 4 * tig);
+                        unsigned v = *(const uint32_t*) p & 0x7f7f7f7fu;
+                        sb[r] = v & ~__vcmpeq4(v, 0x7f7f7f7fu);
+                    }
                 }
 #pragma unroll
                 for (int u = 0; u < 2; ++u) {

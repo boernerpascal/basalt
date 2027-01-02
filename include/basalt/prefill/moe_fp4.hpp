@@ -97,6 +97,9 @@ struct Product {
     /// A layer's gate/up product (base set, swiglu): the tail-scaled GELU gate (tanh form) gelu(g s_gate) (u s_up) s_down
     /// in place of the SwiGLU (no softcaps).
     bool gelu = false;
+    /// The matrix in the column-major layout of kernels::cpu::nvfp4_permute_down_colmajor, at the same bytes: the plain `two` product of a
+    /// layer's experts (no gate, w_rows a multiple of 256, w_cols of 128). The row-major product's bits.
+    bool colmajor = false;
 };
 void run(const Product& p, void* stream);
 /// The first product of a layer's experts without a gate, in one launch: h = relu(cap tanh(u s_up / cap))^2 of `up`'s rows (blobs or

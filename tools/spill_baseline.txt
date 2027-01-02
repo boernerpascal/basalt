@@ -479,7 +479,7 @@
 32	void basalt::prefill::(anonymous namespace)::norm_rope_kernel<true, unsigned short, unsigned short>(unsigned short const*, long, long, unsigned short*, long, long, float const*, long, float, long, float, float, float, float, float, float, int const*, basalt::kernels::RopeTab, int, unsigned int)
 32	void basalt::prefill::(anonymous namespace)::rope_kernel<false>(float*, long, long, long, long, float, float, float, float, float, float, int const*, basalt::kernels::RopeTab)
 32	void basalt::prefill::(anonymous namespace)::rope_kernel<true>(float*, long, long, long, long, float, float, float, float, float, float, int const*, basalt::kernels::RopeTab)
-8	void basalt::prefill::fp4::(anonymous namespace)::gemm_kernel_256<false, false, false>(basalt::prefill::fp4::(anonymous namespace)::GemmArgs)
+8	void basalt::prefill::fp4::(anonymous namespace)::gemm_kernel_256<false, false, false, false>(basalt::prefill::fp4::(anonymous namespace)::GemmArgs)
 32	void basalt::prefill::fp8::(anonymous namespace)::gemm_kernel<false>(basalt::prefill::fp8::(anonymous namespace)::Args)
 32	void basalt::prefill::fp8::(anonymous namespace)::gemm_kernel<true>(basalt::prefill::fp8::(anonymous namespace)::Args)
 8	void basalt::prefill::fp8::(anonymous namespace)::quantize_kernel<true, float>(float const*, long, long, unsigned char*, float*, float const*, float, float*)

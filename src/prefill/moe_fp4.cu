@@ -151,16 +151,16 @@ template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false> void la
     gemm_kernel<GATHER, SWIGLU, FLAT, TWO><<<grid, kThreads, smem_bytes<TWO ? 2 : 1>(), s>>>(a);
     ck(cudaGetLastError(), "gemm");
 }
-template <bool GATHER, bool SWIGLU, bool RELU2 = false> void launch256(const GemmArgs& a, dim3 grid, cudaStream_t s) {
+template <bool GATHER, bool SWIGLU, bool RELU2 = false, bool CM = false> void launch256(const GemmArgs& a, dim3 grid, cudaStream_t s) {
     static std::atomic<bool> configured[64];
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
     if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(gemm_kernel_256<GATHER, SWIGLU, RELU2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem256), "smem");
+        ck(cudaFuncSetAttribute(gemm_kernel_256<GATHER, SWIGLU, RELU2, CM>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem256), "smem");
         configured[dev].store(true, std::memory_order_release);
     }
-    gemm_kernel_256<GATHER, SWIGLU, RELU2><<<grid, kThreads, kSmem256, s>>>(a);
+    gemm_kernel_256<GATHER, SWIGLU, RELU2, CM><<<grid, kThreads, kSmem256, s>>>(a);
     ck(cudaGetLastError(), "gemm256");
 }
 
@@ -172,6 +172,10 @@ void run(const Product& p, void* stream) {
             std::exit(1);
         }
         const bool wide = p.two && p.w_rows % kRows256 == 0;
+        if (p.colmajor && (!wide || p.swiglu || p.w_cols % kKTile)) {
+            basalt::log::error("basalt", "prefill fp4: column-major weights take the plain `two` product of 256-row blocks and whole k-tiles");
+            std::exit(1);
+        }
         if (p.w_cols % 64 || (!wide && (p.w_cols / 64 * 36) % 8)) {
             basalt::log::error("basalt", "prefill fp4: %lld weight columns (whole 64-value blocks; the 128-row tiles take 8-byte rows)",
                                (long long) p.w_cols);
@@ -189,6 +193,7 @@ void run(const Product& p, void* stream) {
             if (wide) {
                 const dim3 grid256((unsigned) (p.w_rows / kRows256), (unsigned) p.blocks, 1);
                 if (p.swiglu) launch256<true, true>(a, grid256, (cudaStream_t) stream);
+                else if (p.colmajor) launch256<false, false, false, true>(a, grid256, (cudaStream_t) stream);
                 else launch256<false, false>(a, grid256, (cudaStream_t) stream);
             } else {
                 if (p.swiglu) launch<true, true, true, true>(a, grid, (cudaStream_t) stream);

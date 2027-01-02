@@ -39,4 +39,11 @@ void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff);
 void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                 float* const* out, int r0, int r1);
 
+/// The same for an NVFP4 W_down (n_ff a multiple of 64): a group of 32 columns is the rows' E4M3 scales of its columns 0 .. 15, those of
+/// its columns 16 .. 31, then the 32 columns, n_embd * (n_ff / 32) * 18 bytes in all, as many as its rows take. `sd`: the matrix's
+/// scale, which multiplies the sums.
+void nvfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff);
+void nvfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, float sd, const float* const* ff, int nt,
+                                float* const* out, int r0, int r1);
+
 }  // namespace basalt::kernels::cpu

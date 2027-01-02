@@ -118,6 +118,9 @@ void mxfp4_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, f
 void mxfp4_512_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {
     absent("mxfp4_512_sparse_down_rows");
 }
+void nvfp4_512_sparse_down_rows(const uint8_t*, int, int, float, const float* const*, int, float* const*, int, int) {
+    absent("nvfp4_512_sparse_down_rows");
+}
 
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_gu_rows");

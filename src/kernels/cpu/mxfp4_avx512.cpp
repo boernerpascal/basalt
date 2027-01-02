@@ -343,11 +343,23 @@ inline __m512 decode_e8m0_half_16(const uint8_t* p) {
     return _mm512_castsi512_ps(_mm512_mask_mov_epi32(normal, sub_m, sub));
 }
 
-template <int NT>
+// The halved E4M3 scales of 16 rows of an NVFP4 matrix (the codes' values are doubled; the converter writes none past 0x7E).
+inline __m512 decode_ue4m3_half_16(const uint8_t* p) {
+    const __m512i v = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) p));
+    const __m512 normal = _mm512_castsi512_ps(_mm512_add_epi32(_mm512_slli_epi32(v, 20), _mm512_set1_epi32(119 << 23)));
+    const __mmask16 sub = _mm512_cmplt_epu32_mask(v, _mm512_set1_epi32(8));
+    if (sub == 0) [[likely]] return normal;
+    return _mm512_mask_mul_ps(normal, sub, _mm512_cvtepi32_ps(v), _mm512_set1_ps(1.0f / 1024.0f));
+}
+template <bool NV> inline __m512 half_scales_16(const uint8_t* p) { return NV ? decode_ue4m3_half_16(p) : decode_e8m0_half_16(p); }
+
+// NV: an NVFP4 matrix (nvfp4_permute_down_colmajor), whose groups have a scale a row for each half of their columns, and its scale `sd`.
+template <int NT, bool NV = false>
 void sparse_down_128(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
-                     int r0, int r1) {
+                     int r0, int r1, float sd = 1.f) {
     const int n_groups = n_ff / 32;
-    const size_t group_bytes = (size_t) n_embd * 17u;
+    constexpr int kHalves = NV ? 2 : 1;   // the group's scales a row
+    const size_t group_bytes = (size_t) n_embd * (16u + kHalves);
     const size_t col_stride = (size_t) (n_embd >> 1);
     const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
     const __m512i m4b = _mm512_set1_epi8(0x0f);
@@ -380,9 +392,11 @@ void sparse_down_128(const uint8_t* w, int n_embd, int n_ff, const float* const*
 
         const auto pf_group = [&](int idx) {
             const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
-            _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
-            _mm_prefetch((const char*) (pg + (size_t) r_base + 64), _MM_HINT_T0);
-            const uint8_t* pcols = pg + (size_t) n_embd + ch0_byte;
+            for (int h = 0; h < kHalves; ++h) {
+                _mm_prefetch((const char*) (pg + (size_t) (h * n_embd + r_base)), _MM_HINT_T0);
+                _mm_prefetch((const char*) (pg + (size_t) (h * n_embd + r_base) + 64), _MM_HINT_T0);
+            }
+            const uint8_t* pcols = pg + (size_t) n_embd * kHalves + ch0_byte;
             uint32_t pm = masks[idx];
             while (pm) {
                 const int pj = std::countr_zero(pm);
@@ -396,79 +410,82 @@ void sparse_down_128(const uint8_t* w, int n_embd, int n_ff, const float* const*
         for (int ai = 0; ai < n_active; ++ai) {
             if (ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
             const int cg = active_cg[ai];
-            uint32_t mask = masks[ai];
-
             const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
-            const uint8_t* cols = g_ptr + (size_t) n_embd + ch0_byte;
-            __m512 g[NT][8];
-            for (int t = 0; t < NT; ++t)
-                for (int k = 0; k < 8; ++k) g[t][k] = z;
+            const uint8_t* cols = g_ptr + (size_t) n_embd * kHalves + ch0_byte;
+            for (int half = 0; half < kHalves; ++half) {
+                uint32_t mask = !NV ? masks[ai] : half ? masks[ai] & 0xffff0000u : masks[ai] & 0xffffu;
+                if (mask == 0) continue;
+                __m512 g[NT][8];
+                for (int t = 0; t < NT; ++t)
+                    for (int k = 0; k < 8; ++k) g[t][k] = z;
 
-            while (mask) {
-                const int j = std::countr_zero(mask);
-                mask &= mask - 1;
-                const __m512i q = _mm512_loadu_si512((const void*) (cols + (size_t) j * col_stride));
-                const __m512i lo = _mm512_and_si512(q, m4b);
-                const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(q, 4), m4b);
-                const __m512i w_lo = _mm512_shuffle_epi8(values, lo);
-                const __m512i w_hi = _mm512_shuffle_epi8(values, hi);
+                while (mask) {
+                    const int j = std::countr_zero(mask);
+                    mask &= mask - 1;
+                    const __m512i q = _mm512_loadu_si512((const void*) (cols + (size_t) j * col_stride));
+                    const __m512i lo = _mm512_and_si512(q, m4b);
+                    const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(q, 4), m4b);
+                    const __m512i w_lo = _mm512_shuffle_epi8(values, lo);
+                    const __m512i w_hi = _mm512_shuffle_epi8(values, hi);
 
-                const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_lo)));
-                const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 1)));
-                const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_hi)));
-                const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 1)));
-                const __m512 w4 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 2)));
-                const __m512 w5 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 3)));
-                const __m512 w6 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 2)));
-                const __m512 w7 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 3)));
+                    const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_lo)));
+                    const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 1)));
+                    const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_hi)));
+                    const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 1)));
+                    const __m512 w4 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 2)));
+                    const __m512 w5 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_lo, 3)));
+                    const __m512 w6 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 2)));
+                    const __m512 w7 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_hi, 3)));
 
-                const int col = cg * 32 + j;
-                for (int t = 0; t < NT; ++t) {
-                    const __m512 a = _mm512_set1_ps(ff[t][col]);
-                    g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
-                    g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
-                    g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
-                    g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
-                    g[t][4] = _mm512_fmadd_ps(w4, a, g[t][4]);
-                    g[t][5] = _mm512_fmadd_ps(w5, a, g[t][5]);
-                    g[t][6] = _mm512_fmadd_ps(w6, a, g[t][6]);
-                    g[t][7] = _mm512_fmadd_ps(w7, a, g[t][7]);
+                    const int col = cg * 32 + j;
+                    for (int t = 0; t < NT; ++t) {
+                        const __m512 a = _mm512_set1_ps(ff[t][col]);
+                        g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
+                        g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
+                        g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
+                        g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
+                        g[t][4] = _mm512_fmadd_ps(w4, a, g[t][4]);
+                        g[t][5] = _mm512_fmadd_ps(w5, a, g[t][5]);
+                        g[t][6] = _mm512_fmadd_ps(w6, a, g[t][6]);
+                        g[t][7] = _mm512_fmadd_ps(w7, a, g[t][7]);
+                    }
                 }
-            }
 
-            const uint8_t* sc = g_ptr + (size_t) r_base;
-            const __m512 s0 = decode_e8m0_half_16(sc + 0);
-            const __m512 s1 = decode_e8m0_half_16(sc + 16);
-            const __m512 s2 = decode_e8m0_half_16(sc + 32);
-            const __m512 s3 = decode_e8m0_half_16(sc + 48);
-            const __m512 s4 = decode_e8m0_half_16(sc + 64);
-            const __m512 s5 = decode_e8m0_half_16(sc + 80);
-            const __m512 s6 = decode_e8m0_half_16(sc + 96);
-            const __m512 s7 = decode_e8m0_half_16(sc + 112);
-            for (int t = 0; t < NT; ++t) {
-                acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
-                acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
-                acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
-                acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
-                acc[t][4] = _mm512_fmadd_ps(g[t][4], s4, acc[t][4]);
-                acc[t][5] = _mm512_fmadd_ps(g[t][5], s5, acc[t][5]);
-                acc[t][6] = _mm512_fmadd_ps(g[t][6], s6, acc[t][6]);
-                acc[t][7] = _mm512_fmadd_ps(g[t][7], s7, acc[t][7]);
+                const uint8_t* sc = g_ptr + (size_t) (half * n_embd + r_base);
+                const __m512 s0 = half_scales_16<NV>(sc + 0);
+                const __m512 s1 = half_scales_16<NV>(sc + 16);
+                const __m512 s2 = half_scales_16<NV>(sc + 32);
+                const __m512 s3 = half_scales_16<NV>(sc + 48);
+                const __m512 s4 = half_scales_16<NV>(sc + 64);
+                const __m512 s5 = half_scales_16<NV>(sc + 80);
+                const __m512 s6 = half_scales_16<NV>(sc + 96);
+                const __m512 s7 = half_scales_16<NV>(sc + 112);
+                for (int t = 0; t < NT; ++t) {
+                    acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
+                    acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
+                    acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
+                    acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
+                    acc[t][4] = _mm512_fmadd_ps(g[t][4], s4, acc[t][4]);
+                    acc[t][5] = _mm512_fmadd_ps(g[t][5], s5, acc[t][5]);
+                    acc[t][6] = _mm512_fmadd_ps(g[t][6], s6, acc[t][6]);
+                    acc[t][7] = _mm512_fmadd_ps(g[t][7], s7, acc[t][7]);
+                }
             }
         }
 
         for (int t = 0; t < NT; ++t) {
             float* dst = out[t] + r_base;
-            for (int k = 0; k < 8; ++k) _mm512_storeu_ps(dst + k * 16, acc[t][k]);
+            for (int k = 0; k < 8; ++k) _mm512_storeu_ps(dst + k * 16, NV ? _mm512_mul_ps(acc[t][k], _mm512_set1_ps(sd)) : acc[t][k]);
         }
     }
 }
 
-template <int NT>
+template <int NT, bool NV = false>
 void sparse_down_64(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out,
-                    int r0, int r1) {
+                    int r0, int r1, float sd = 1.f) {
     const int n_groups = n_ff / 32;
-    const size_t group_bytes = (size_t) n_embd * 17u;
+    constexpr int kHalves = NV ? 2 : 1;   // the group's scales a row
+    const size_t group_bytes = (size_t) n_embd * (16u + kHalves);
     const size_t col_stride = (size_t) (n_embd >> 1);
     const __m512i values = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*) kvalues_mxfp4));
     const __m256i m4b = _mm256_set1_epi8(0x0f);
@@ -501,8 +518,8 @@ void sparse_down_64(const uint8_t* w, int n_embd, int n_ff, const float* const* 
 
         const auto pf_group = [&](int idx) {
             const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
-            _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
-            const uint8_t* pcols = pg + (size_t) n_embd + ch_byte;
+            for (int h = 0; h < kHalves; ++h) _mm_prefetch((const char*) (pg + (size_t) (h * n_embd + r_base)), _MM_HINT_T0);
+            const uint8_t* pcols = pg + (size_t) n_embd * kHalves + ch_byte;
             uint32_t pm = masks[idx];
             while (pm) {
                 const int pj = std::countr_zero(pm);
@@ -516,54 +533,56 @@ void sparse_down_64(const uint8_t* w, int n_embd, int n_ff, const float* const* 
         for (int ai = 0; ai < n_active; ++ai) {
             if (ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
             const int cg = active_cg[ai];
-            uint32_t mask = masks[ai];
-
             const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
-            const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
-            __m512 g[NT][4];
-            for (int t = 0; t < NT; ++t)
-                for (int k = 0; k < 4; ++k) g[t][k] = z;
+            const uint8_t* cols = g_ptr + (size_t) n_embd * kHalves + ch_byte;
+            for (int half = 0; half < kHalves; ++half) {
+                uint32_t mask = !NV ? masks[ai] : half ? masks[ai] & 0xffff0000u : masks[ai] & 0xffffu;
+                if (mask == 0) continue;
+                __m512 g[NT][4];
+                for (int t = 0; t < NT; ++t)
+                    for (int k = 0; k < 4; ++k) g[t][k] = z;
 
-            while (mask) {
-                const int j = std::countr_zero(mask);
-                mask &= mask - 1;
-                const __m256i q = _mm256_loadu_si256((const __m256i*) (cols + (size_t) j * col_stride));
-                const __m256i lo = _mm256_and_si256(q, m4b);
-                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
-                const __m512i codes = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
-                const __m512i w_i8 = _mm512_shuffle_epi8(values, codes);
+                while (mask) {
+                    const int j = std::countr_zero(mask);
+                    mask &= mask - 1;
+                    const __m256i q = _mm256_loadu_si256((const __m256i*) (cols + (size_t) j * col_stride));
+                    const __m256i lo = _mm256_and_si256(q, m4b);
+                    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
+                    const __m512i codes = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+                    const __m512i w_i8 = _mm512_shuffle_epi8(values, codes);
 
-                const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_i8)));
-                const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 1)));
-                const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 2)));
-                const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 3)));
+                    const __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_castsi512_si128(w_i8)));
+                    const __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 1)));
+                    const __m512 w2 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 2)));
+                    const __m512 w3 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm512_extracti32x4_epi32(w_i8, 3)));
 
-                const int col = cg * 32 + j;
-                for (int t = 0; t < NT; ++t) {
-                    const __m512 a = _mm512_set1_ps(ff[t][col]);
-                    g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
-                    g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
-                    g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
-                    g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
+                    const int col = cg * 32 + j;
+                    for (int t = 0; t < NT; ++t) {
+                        const __m512 a = _mm512_set1_ps(ff[t][col]);
+                        g[t][0] = _mm512_fmadd_ps(w0, a, g[t][0]);
+                        g[t][1] = _mm512_fmadd_ps(w1, a, g[t][1]);
+                        g[t][2] = _mm512_fmadd_ps(w2, a, g[t][2]);
+                        g[t][3] = _mm512_fmadd_ps(w3, a, g[t][3]);
+                    }
                 }
-            }
 
-            const uint8_t* sc = g_ptr + (size_t) r_base;
-            const __m512 s0 = decode_e8m0_half_16(sc + 0);
-            const __m512 s1 = decode_e8m0_half_16(sc + 16);
-            const __m512 s2 = decode_e8m0_half_16(sc + 32);
-            const __m512 s3 = decode_e8m0_half_16(sc + 48);
-            for (int t = 0; t < NT; ++t) {
-                acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
-                acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
-                acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
-                acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
+                const uint8_t* sc = g_ptr + (size_t) (half * n_embd + r_base);
+                const __m512 s0 = half_scales_16<NV>(sc + 0);
+                const __m512 s1 = half_scales_16<NV>(sc + 16);
+                const __m512 s2 = half_scales_16<NV>(sc + 32);
+                const __m512 s3 = half_scales_16<NV>(sc + 48);
+                for (int t = 0; t < NT; ++t) {
+                    acc[t][0] = _mm512_fmadd_ps(g[t][0], s0, acc[t][0]);
+                    acc[t][1] = _mm512_fmadd_ps(g[t][1], s1, acc[t][1]);
+                    acc[t][2] = _mm512_fmadd_ps(g[t][2], s2, acc[t][2]);
+                    acc[t][3] = _mm512_fmadd_ps(g[t][3], s3, acc[t][3]);
+                }
             }
         }
 
         for (int t = 0; t < NT; ++t) {
             float* dst = out[t] + r_base;
-            for (int k = 0; k < 4; ++k) _mm512_storeu_ps(dst + k * 16, acc[t][k]);
+            for (int k = 0; k < 4; ++k) _mm512_storeu_ps(dst + k * 16, NV ? _mm512_mul_ps(acc[t][k], _mm512_set1_ps(sd)) : acc[t][k]);
         }
     }
 }
@@ -615,8 +634,10 @@ void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
     }
 }
 
-void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
-                                float* const* out, int r0, int r1) {
+namespace {
+template <bool NV>
+void sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, float sd, const float* const* ff, int nt,
+                      float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     constexpr int kSparseMaxT = 6;
     const bool align128 = ((r1 - r0) % 128) == 0 && (r0 % 128) == 0;
@@ -625,20 +646,30 @@ void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff,
         const float* const* f = ff + t0;
         float* const* o = out + t0;
         if (align128 && k == 1) {
-            sparse_down_128<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1);
+            sparse_down_128<1, NV>(w_colmajor, n_embd, n_ff, f, o, r0, r1, sd);
         } else if (align128 && k == 2) {
-            sparse_down_128<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1);
+            sparse_down_128<2, NV>(w_colmajor, n_embd, n_ff, f, o, r0, r1, sd);
         } else {
             switch (k) {
-                case 1: sparse_down_64<1>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                case 2: sparse_down_64<2>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                case 3: sparse_down_64<3>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                case 4: sparse_down_64<4>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                case 5: sparse_down_64<5>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-                default: sparse_down_64<6>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+                case 1: sparse_down_64<1, NV>(w_colmajor, n_embd, n_ff, f, o, r0, r1, sd); break;
+                case 2: sparse_down_64<2, NV>(w_colmajor, n_embd, n_ff, f, o, r0, r1, sd); break;
+                case 3: sparse_down_64<3, NV>(w_colmajor, n_embd, n_ff, f, o, r0, r1, sd); break;
+                case 4: sparse_down_64<4, NV>(w_colmajor, n_embd, n_ff, f, o, r0, r1, sd); break;
+                case 5: sparse_down_64<5, NV>(w_colmajor, n_embd, n_ff, f, o, r0, r1, sd); break;
+                default: sparse_down_64<6, NV>(w_colmajor, n_embd, n_ff, f, o, r0, r1, sd); break;
             }
         }
     }
+}
+}  // namespace
+
+void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
+                                float* const* out, int r0, int r1) {
+    sparse_down_rows<false>(w_colmajor, n_embd, n_ff, 1.f, ff, nt, out, r0, r1);
+}
+void nvfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, float sd, const float* const* ff, int nt,
+                                float* const* out, int r0, int r1) {
+    sparse_down_rows<true>(w_colmajor, n_embd, n_ff, sd, ff, nt, out, r0, r1);
 }
 
 }  // namespace basalt::kernels::cpu

@@ -8,6 +8,8 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/mxfp4_neon.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/nvfp4_avx2.hpp"
+#include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -480,22 +482,25 @@ int check_dispatch() {
     return bad;
 }
 
-// The scalar inverse of mxfp4_permute_down_colmajor (the layout its header describes), for the round trip.
-std::vector<uint8_t> unpermute_ref(const std::vector<uint8_t>& cm, int H, int FF) {
-    const int G = FF / 32;
-    const size_t row_bytes = (size_t) G * 17, group_bytes = (size_t) H * 17, col_stride = (size_t) H / 2;
+// The scalar inverse of mxfp4_permute_down_colmajor and nvfp4_permute_down_colmajor (the layouts their header describes), for the round trip.
+std::vector<uint8_t> unpermute_ref(const std::vector<uint8_t>& cm, int H, int FF, bool nv) {
+    const int G = FF / 32, S = nv ? 2 : 1;
+    const size_t row_bytes = (size_t) G * (16 + S), group_bytes = (size_t) H * (16 + S), col_stride = (size_t) H / 2;
     std::vector<uint8_t> rm(cm.size());
     for (int cg = 0; cg < G; ++cg) {
         const uint8_t* g = cm.data() + (size_t) cg * group_bytes;
         for (int r = 0; r < H; ++r) {
-            uint8_t* blk = rm.data() + (size_t) r * row_bytes + (size_t) cg * 17;
-            blk[0] = g[r];
+            uint8_t* row = rm.data() + (size_t) r * row_bytes;
+            uint8_t* sc = nv ? row + (size_t) (cg / 2) * 36 + (cg % 2) * 2 : row + (size_t) cg * 17;
+            uint8_t* q = nv ? row + (size_t) (cg / 2) * 36 + 4 + (cg % 2) * 16 : sc + 1;
+            for (int h = 0; h < S; ++h) sc[h] = g[h * H + r];
             const size_t byte = (size_t) (r / 64) * 32 + (size_t) (r % 32);
             const int shift = (r % 64) >= 32 ? 4 : 0;
             for (int m = 0; m < 16; ++m) {
-                const int lo = (g[H + (size_t) m * col_stride + byte] >> shift) & 15;
-                const int hi = (g[H + (size_t) (m + 16) * col_stride + byte] >> shift) & 15;
-                blk[1 + m] = (uint8_t) (lo | hi << 4);
+                const int c = nv ? m + m / 8 * 8 : m, d = c + (nv ? 8 : 16);   // byte m's two columns
+                const int lo = (g[S * H + (size_t) c * col_stride + byte] >> shift) & 15;
+                const int hi = (g[S * H + (size_t) d * col_stride + byte] >> shift) & 15;
+                q[m] = (uint8_t) (lo | hi << 4);
             }
         }
     }
@@ -509,30 +514,54 @@ void random_mxfp4(std::vector<uint8_t>& w, std::mt19937& rng) {
     }
 }
 
-// The gateless ReLU2 expert's column-major W_down: a byte-exact round trip (every build), then the x86 sparse FP32
-// down rows on ~82%-zero h against double precision, the dense Q8_0 rows (reported), and themselves alone and in any
-// batch or 64-row split (bitwise). A NaN h reaches its outputs.
-int check_sparse_down(int H, int FF) {
+void random_nvfp4(std::vector<uint8_t>& w, std::mt19937& rng) {
+    for (size_t i = 0; i < w.size(); ++i) w[i] = i % 36 < 4 ? (uint8_t) (rng() % 16 == 0 ? rng() % 8 : 0x28 + rng() % 0x20) : (uint8_t) rng();
+}
+
+// The sparse down rows of one format and instruction set; `sd`: an NVFP4 matrix's scale.
+struct SparseRows {
+    bool nv, wide;
+    float sd;
+    void operator()(const uint8_t* w, int H, int FF, const float* const* ff, int nt, float* const* out, int r0, int r1) const {
+        if (nv) (wide ? cpu::nvfp4_512_sparse_down_rows : cpu::nvfp4_256_sparse_down_rows)(w, H, FF, sd, ff, nt, out, r0, r1);
+        else (wide ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows)(w, H, FF, ff, nt, out, r0, r1);
+    }
+};
+struct DenseRows {
+    bool nv, wide;
+    float sd;
+    void operator()(const uint8_t* w, size_t row, int FF, const void* const* h, int nt, float* const* out, int r0, int r1) const {
+        if (nv) (wide ? cpu::nvfp4_512_down_rows : cpu::nvfp4_256_down_rows)(w, row, FF, sd, h, nt, out, r0, r1);
+        else (wide ? cpu::mxfp4_512_down_rows : cpu::mxfp4_256_down_rows)(w, row, FF, h, nt, out, r0, r1);
+    }
+};
+
+// The gateless ReLU2 expert's column-major W_down in MXFP4 or NVFP4: a byte-exact round trip (every build), then the x86
+// sparse FP32 down rows on ~82%-zero h against double precision, the dense Q8_0 rows (reported), and themselves alone and
+// in any batch or 64-row split (bitwise). A NaN h reaches its outputs.
+int check_sparse_down(int H, int FF, bool nv = false) {
     constexpr int T = 8;
-    const size_t dn_row = ggml_row_size(GGML_TYPE_MXFP4, FF);
+    const ggml_type type = nv ? GGML_TYPE_NVFP4 : GGML_TYPE_MXFP4;
+    const float sd = nv ? 0.0078f : 1.f;
+    const size_t dn_row = ggml_row_size(type, FF);
     std::vector<uint8_t> w_dn(dn_row * H);
     std::mt19937 rng(2026 + H);
-    random_mxfp4(w_dn, rng);
+    nv ? random_nvfp4(w_dn, rng) : random_mxfp4(w_dn, rng);
     // the column-major layout: a byte-exact round trip
     std::vector<uint8_t> w_perm = w_dn;
-    cpu::mxfp4_permute_down_colmajor(w_perm.data(), H, FF);
-    const bool moved = w_perm != w_dn, round = unpermute_ref(w_perm, H, FF) == w_dn;
+    (nv ? cpu::nvfp4_permute_down_colmajor : cpu::mxfp4_permute_down_colmajor)(w_perm.data(), H, FF);
+    const bool moved = w_perm != w_dn, round = unpermute_ref(w_perm, H, FF, nv) == w_dn;
     int bad_sp = (!moved || !round) ? 1 : 0;
-    std::printf("  permute_down_colmajor (%dx%d): %zu bytes, round trip %s\n", H, FF, w_perm.size(),
+    std::printf("  %s_permute_down_colmajor (%dx%d): %zu bytes, round trip %s\n", nv ? "nvfp4" : "mxfp4", H, FF, w_perm.size(),
                 moved && round ? "byte-exact" : "FAIL");
     if (!cpu::cpu_avx2_ok() || FF % 64 != 0) return bad_sp;
     for (bool wide : {false, true}) {
         if (wide && !cpu::cpu_avx512_novbmi_ok()) continue;
         rng.seed(4051 + H);   // the same h on both ISAs
-        const auto sparse = wide ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows;
-        const auto dense = wide ? cpu::mxfp4_512_down_rows : cpu::mxfp4_256_down_rows;
+        const SparseRows sparse{nv, wide, sd};
+        const DenseRows dense{nv, wide, sd};
         const auto* q = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
-        const auto* dw = ggml_get_type_traits(GGML_TYPE_MXFP4);
+        const auto* dw = ggml_get_type_traits(type);
         std::normal_distribution<float> nd(0.f, 0.25f);
         std::vector<float> wrow(FF);
 
@@ -562,7 +591,7 @@ int check_sparse_down(int H, int FF) {
             for (int t = 0; t < T; ++t) {
                 double sum = 0.0;
                 for (int c = 0; c < FF; ++c) sum += (double) wrow[c] * (double) ff[t][c];
-                dn_exp[t][r] = sum;
+                dn_exp[t][r] = sum * sd;
             }
         }
         for (int t = 0; t < T; ++t) {
@@ -594,7 +623,7 @@ int check_sparse_down(int H, int FF) {
                     std::vector<std::vector<float>> narrow(nt, std::vector<float>(H));
                     float* out[T];
                     for (int t = 0; t < nt; ++t) out[t] = narrow[t].data();
-                    cpu::mxfp4_256_sparse_down_rows(w_perm.data(), H, FF, ffp + off, nt, out, 0, H);
+                    SparseRows{nv, false, sd}(w_perm.data(), H, FF, ffp + off, nt, out, 0, H);
                     for (int t = 0; t < nt; ++t)
                         if (std::memcmp(out[t], dn_out[t], (size_t) H * sizeof(float))) ++bad_sp;
                 }
@@ -621,7 +650,7 @@ int check_sparse_down(int H, int FF) {
             for (float v : on) nans += std::isnan(v);
             if (nans != (size_t) H) ++bad_sp;
         }
-        {   // E8M0 0 and 1 have subnormal half-scales. Code 2 is +1, so a large h gives an exact normal result.
+        if (!nv) {   // E8M0 0 and 1 have subnormal half-scales. Code 2 is +1, so a large h gives an exact normal result.
             uint8_t w[64 * 17] = {};
             for (int r = 0; r < 64; ++r) {
                 w[17 * r] = (uint8_t) (r % 2);
@@ -640,9 +669,9 @@ int check_sparse_down(int H, int FF) {
             for (float v : y)
                 if (v != 0.f) ++bad_sp;
         }
-        std::printf("  %-9s sparse_down (%dx%d, 82%% zero): vs f64 abs=%.3e rel=%.3e | dense q8 vs f64 abs=%.3e "
+        std::printf("  %-9s %s sparse_down (%dx%d, 82%% zero): vs f64 abs=%.3e rel=%.3e | dense q8 vs f64 abs=%.3e "
                     "rel=%.3e | vs dense abs=%.3e rel=%.3e | batch bit_diff=%zu %s\n",
-                    wide ? "AVX512" : "AVX2", H, FF, sp_abs, sp_rel, q8_abs, q8_rel, diff_abs, diff_rel, batch_bits,
+                    wide ? "AVX512" : "AVX2", nv ? "nvfp4" : "mxfp4", H, FF, sp_abs, sp_rel, q8_abs, q8_rel, diff_abs, diff_rel, batch_bits,
                     bad_sp ? "FAIL" : "ok");
     }
     return bad_sp;
@@ -650,21 +679,21 @@ int check_sparse_down(int H, int FF) {
 
 // The gateless ReLU2 expert's down rows at a layer's real size, over an arena past the caches: dense on Q8_0 h and
 // sparse (column-major) on FP32 h.
-void bench_sparse_down(int H, int FF, int threads) {
+void bench_sparse_down(int H, int FF, int threads, bool nv = false) {
     if (!cpu::cpu_avx2_ok()) return;
     const bool wide = cpu::cpu_avx512_novbmi_ok();
     constexpr int n_exp = 128, T = 6;
-    const size_t dn_row = ggml_row_size(GGML_TYPE_MXFP4, FF);
+    const size_t dn_row = ggml_row_size(nv ? GGML_TYPE_NVFP4 : GGML_TYPE_MXFP4, FF);
     const size_t dn_bytes = dn_row * H;
     std::mt19937 rng(7);
     std::vector<uint8_t> dn_arena((size_t) n_exp * dn_bytes);
-    random_mxfp4(dn_arena, rng);
+    nv ? random_nvfp4(dn_arena, rng) : random_mxfp4(dn_arena, rng);
     std::vector<uint8_t> dn_perm = dn_arena;
-    for (int e = 0; e < n_exp; ++e) cpu::mxfp4_permute_down_colmajor(dn_perm.data() + (size_t) e * dn_bytes, H, FF);
+    for (int e = 0; e < n_exp; ++e) (nv ? cpu::nvfp4_permute_down_colmajor : cpu::mxfp4_permute_down_colmajor)(dn_perm.data() + (size_t) e * dn_bytes, H, FF);
     std::vector<std::vector<uint8_t>> h_q8(T, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, FF)));
     std::vector<std::vector<float>> h_f(T, std::vector<float>(FF, 0.f));
-    const auto sparse = wide ? cpu::mxfp4_512_sparse_down_rows : cpu::mxfp4_256_sparse_down_rows;
-    const auto dense = wide ? cpu::mxfp4_512_down_rows : cpu::mxfp4_256_down_rows;
+    const SparseRows sparse{nv, wide, 0.0078f};
+    const DenseRows dense{nv, wide, 0.0078f};
     const auto* q = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
     std::normal_distribution<float> nd(0.f, 0.25f);
     std::uniform_real_distribution<float> ud(0.f, 1.f);
@@ -682,7 +711,7 @@ void bench_sparse_down(int H, int FF, int threads) {
                     for (int t = 0; t < nt; ++t) used |= fp[t][c] != 0.f;
                     active += used;
                 }
-                if (active) bytes += (size_t) H * (2 + active) / 2;
+                if (active) bytes += (size_t) H * ((nv ? 4 : 2) + active) / 2;
             }
         }
         constexpr int reps = 4;
@@ -731,7 +760,7 @@ void bench_sparse_down(int H, int FF, int threads) {
             hp[t] = h_q8[t].data();
             fp[t] = h_f[t].data();
         }
-        std::printf("  %s masks (%s)\n", shared ? "correlated" : "independent", wide ? "AVX512" : "AVX2");
+        std::printf("  %s, %s masks (%s)\n", nv ? "nvfp4" : "mxfp4", shared ? "correlated" : "independent", wide ? "AVX512" : "AVX2");
         for (int nt : {1, 2, 3, 4, 5, 6}) {
             one("down dense q8", 0, nt, nthr);
             one("down sparse f32", 1, nt, nthr);
@@ -823,6 +852,7 @@ void run_bench() {
     }
     bench_sparse_down(1024, 2048, threads);
     bench_sparse_down(768, 4096, threads);
+    bench_sparse_down(768, 4096, threads, true);
 }
 
 }  // namespace
@@ -897,6 +927,9 @@ int main(int argc, char** argv) {
     bad += check_sparse_down(192, 96);     // odd chunk count (3) and odd group count (3)
     bad += check_sparse_down(1024, 2048);
     bad += check_sparse_down(768, 4096);   // a gateless MXFP4 expert of 768 x 4096
+    bad += check_sparse_down(64, 64, true);
+    bad += check_sparse_down(192, 192, true);
+    bad += check_sparse_down(768, 4096, true);
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;

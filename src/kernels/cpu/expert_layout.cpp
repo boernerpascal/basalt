@@ -525,19 +525,29 @@ BASALT_FORCEINLINE void transpose_16x16_u8(__m128i r[16]) {
 }
 #endif
 
+// A row's part in a group of 32 columns. MXFP4: a block of 17 bytes, the scale, then 16 bytes with columns m and m + 16 in byte m. NVFP4:
+// half a block of 36 bytes, two of its four scales and 16 of its 32 code bytes, byte m with columns c and c + 8, c = m + 8 (m / 8).
+template <bool NV> constexpr size_t kGroupRow = NV ? 18 : 17;
+template <bool NV> constexpr int kScales = NV ? 2 : 1;
+template <bool NV> constexpr int col_low(int m) { return NV ? m + (m & 8) : m; }
+template <bool NV> constexpr int col_high(int m) { return col_low<NV>(m) + (NV ? 8 : 16); }
+
+template <bool NV>
 BASALT_FORCEINLINE void permute_chunk_group(const uint8_t* src, uint8_t* g_dst, int n_embd, size_t row_bytes,
                                             size_t col_stride, int ch, int cg) {
     const int r_lo_base = ch * 64;
     const int r_hi_base = r_lo_base + 32;
     const size_t ch_off = (size_t) ch * 32u;
-    const size_t cg_off = (size_t) cg * 17u;
-    uint8_t* cols = g_dst + (size_t) n_embd;
-    const uint8_t* p_lo = src + (size_t) r_lo_base * row_bytes + cg_off;
-    const uint8_t* p_hi = src + (size_t) r_hi_base * row_bytes + cg_off;
-    for (int k = 0; k < 32; ++k) {
-        g_dst[r_lo_base + k] = p_lo[(size_t) k * row_bytes];
-        g_dst[r_hi_base + k] = p_hi[(size_t) k * row_bytes];
-    }
+    const size_t sc_off = NV ? (size_t) (cg >> 1) * 36u + (size_t) (cg & 1) * 2u : (size_t) cg * 17u;
+    const size_t q_off = NV ? (size_t) (cg >> 1) * 36u + 4u + (size_t) (cg & 1) * 16u : sc_off + 1u;
+    uint8_t* cols = g_dst + (size_t) kScales<NV> * (size_t) n_embd;
+    const uint8_t* p_lo = src + (size_t) r_lo_base * row_bytes;
+    const uint8_t* p_hi = src + (size_t) r_hi_base * row_bytes;
+    for (int h = 0; h < kScales<NV>; ++h)
+        for (int k = 0; k < 32; ++k) {
+            g_dst[h * n_embd + r_lo_base + k] = p_lo[(size_t) k * row_bytes + sc_off + (size_t) h];
+            g_dst[h * n_embd + r_hi_base + k] = p_hi[(size_t) k * row_bytes + sc_off + (size_t) h];
+        }
 #if defined(BASALT_ARCH_X86)
     const __m128i m0f = _mm_set1_epi8(0x0F);
     const __m128i mf0 = _mm_set1_epi8(static_cast<char>(0xF0));
@@ -545,7 +555,7 @@ BASALT_FORCEINLINE void permute_chunk_group(const uint8_t* src, uint8_t* g_dst, 
         __m128i lo[16], hi[16];
         const size_t base_k = (size_t) half * 16u;
         for (int i = 0; i < 16; ++i) {
-            const size_t roff = (base_k + (size_t) i) * row_bytes + 1u;
+            const size_t roff = (base_k + (size_t) i) * row_bytes + q_off;
             const __m128i vlo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p_lo + roff));
             const __m128i vhi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p_hi + roff));
             lo[i] = _mm_or_si128(_mm_and_si128(vlo, m0f), _mm_slli_epi16(_mm_and_si128(vhi, m0f), 4));
@@ -555,15 +565,15 @@ BASALT_FORCEINLINE void permute_chunk_group(const uint8_t* src, uint8_t* g_dst, 
         transpose_16x16_u8(hi);
         const size_t dst_off = ch_off + base_k;
         for (int m = 0; m < 16; ++m) {
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(cols + (size_t) m * col_stride + dst_off), lo[m]);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(cols + (size_t) (m + 16) * col_stride + dst_off), hi[m]);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(cols + (size_t) col_low<NV>(m) * col_stride + dst_off), lo[m]);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(cols + (size_t) col_high<NV>(m) * col_stride + dst_off), hi[m]);
         }
     }
 #else
     uint8_t t_lo[16][32], t_hi[16][32];
     for (int k = 0; k < 32; ++k) {
-        const uint8_t* b_lo = p_lo + (size_t) k * row_bytes + 1u;
-        const uint8_t* b_hi = p_hi + (size_t) k * row_bytes + 1u;
+        const uint8_t* b_lo = p_lo + (size_t) k * row_bytes + q_off;
+        const uint8_t* b_hi = p_hi + (size_t) k * row_bytes + q_off;
         for (int m = 0; m < 16; ++m) {
             const uint8_t vlo = b_lo[m];
             const uint8_t vhi = b_hi[m];
@@ -572,36 +582,40 @@ BASALT_FORCEINLINE void permute_chunk_group(const uint8_t* src, uint8_t* g_dst, 
         }
     }
     for (int m = 0; m < 16; ++m) {
-        std::memcpy(cols + (size_t) m * col_stride + ch_off, t_lo[m], 32);
-        std::memcpy(cols + (size_t) (m + 16) * col_stride + ch_off, t_hi[m], 32);
+        std::memcpy(cols + (size_t) col_low<NV>(m) * col_stride + ch_off, t_lo[m], 32);
+        std::memcpy(cols + (size_t) col_high<NV>(m) * col_stride + ch_off, t_hi[m], 32);
     }
 #endif
 }
-}  // namespace
 
-void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
-    if (!down_blob || !mxfp4_sparse_down_fits(n_embd, n_ff)) return;
+template <bool NV>
+void permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
+    if (!down_blob || !mxfp4_sparse_down_fits(n_embd, n_ff) || (NV && n_ff % 64 != 0)) return;
     const int n_groups = n_ff / 32;
     const int n_chunks = n_embd / 64;
-    const size_t total = (size_t) n_embd * (size_t) n_groups * 17u;
+    const size_t total = (size_t) n_embd * (size_t) n_groups * kGroupRow<NV>;
     thread_local std::vector<uint8_t> tmp;
     if (tmp.size() < total) tmp.resize(total);
 
     uint8_t* dst = tmp.data();
-    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t group_bytes = (size_t) n_embd * kGroupRow<NV>;
     const size_t col_stride = (size_t) (n_embd >> 1);
-    const size_t row_bytes = (size_t) n_groups * 17u;
+    const size_t row_bytes = (size_t) n_groups * kGroupRow<NV>;
     // Process source row chunks in L2-resident pairs (128 rows) so each column writes a full 64B cache line into TLS tmp,
     // then stream the finished column-major plane back into down_blob with one contiguous copy.
     for (int ch0 = 0; ch0 < n_chunks; ch0 += 2) {
         const bool has_pair = ch0 + 1 < n_chunks;
         for (int cg = 0; cg < n_groups; ++cg) {
             uint8_t* g_dst = dst + (size_t) cg * group_bytes;
-            permute_chunk_group(down_blob, g_dst, n_embd, row_bytes, col_stride, ch0, cg);
-            if (has_pair) permute_chunk_group(down_blob, g_dst, n_embd, row_bytes, col_stride, ch0 + 1, cg);
+            permute_chunk_group<NV>(down_blob, g_dst, n_embd, row_bytes, col_stride, ch0, cg);
+            if (has_pair) permute_chunk_group<NV>(down_blob, g_dst, n_embd, row_bytes, col_stride, ch0 + 1, cg);
         }
     }
     std::memcpy(down_blob, dst, total);
 }
+}  // namespace
+
+void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) { permute_down_colmajor<false>(down_blob, n_embd, n_ff); }
+void nvfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) { permute_down_colmajor<true>(down_blob, n_embd, n_ff); }
 
 }  // namespace basalt::kernels::cpu

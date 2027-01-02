@@ -80,13 +80,24 @@ int active_groups(const float* const* ff, int n_groups, uint32_t* masks, int* ac
     return n_active;
 }
 
-template <int NT, int RP>
-void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out, int r0, int r1) {
+// The halved E4M3 scales of 8 rows of an NVFP4 matrix (mxfp4_avx512.cpp's decode_ue4m3_half_16).
+inline __m256 ue4m3_half_8(const uint8_t* p) {
+    const __m256i v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) p));
+    const __m256 normal = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(v, 20), _mm256_set1_epi32(119 << 23)));
+    const __m256i sub_m = _mm256_cmpgt_epi32(_mm256_set1_epi32(8), v);
+    if (_mm256_testz_si256(sub_m, sub_m)) [[likely]] return normal;
+    return _mm256_blendv_ps(normal, _mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(1.0f / 1024.0f)), _mm256_castsi256_ps(sub_m));
+}
+
+// NV: an NVFP4 matrix (nvfp4_permute_down_colmajor), whose groups have a scale a row for each half of their columns, and its scale `sd`.
+template <int NT, int RP, bool NV>
+void rows(const uint8_t* w, int n_embd, int n_ff, float sd, const float* const* ff, float* const* out, int r0, int r1) {
     static_assert(RP == 16 || RP == 32 || RP == 64);
     constexpr int V = RP / 8;
     static_assert(NT * V <= 8);
     const int n_groups = n_ff / 32;
-    const size_t group_bytes = (size_t) n_embd * 17u;
+    constexpr int kHalves = NV ? 2 : 1;   // the group's scales a row
+    const size_t group_bytes = (size_t) n_embd * (16u + kHalves);
     const size_t col_stride = (size_t) (n_embd >> 1);
     const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_mxfp4);
     const __m128i m4b = _mm_set1_epi8(0x0f);
@@ -101,8 +112,8 @@ void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float*
         const size_t ch_byte = (size_t) (r_base >> 6) * 32u;
         const auto pf_group = [&](int idx) {
             const uint8_t* pg = w + (size_t) active_cg[idx] * group_bytes;
-            _mm_prefetch((const char*) (pg + (size_t) r_base), _MM_HINT_T0);
-            const uint8_t* pcols = pg + (size_t) n_embd + ch_byte;
+            for (int h = 0; h < kHalves; ++h) _mm_prefetch((const char*) (pg + (size_t) (h * n_embd + r_base)), _MM_HINT_T0);
+            const uint8_t* pcols = pg + (size_t) n_embd * kHalves + ch_byte;
             uint32_t pm = masks[idx];
             while (pm) {
                 const int pj = std::countr_zero(pm);
@@ -124,62 +135,82 @@ void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float*
             for (int ai = 0; ai < n_active; ++ai) {
                 if (p == 0 && ai + kPfAhead < n_active) pf_group(ai + kPfAhead);
                 const int cg = active_cg[ai];
-                uint32_t mask = masks[ai];
                 const uint8_t* g_ptr = w + (size_t) cg * group_bytes;
-                const uint8_t* cols = g_ptr + (size_t) n_embd + ch_byte;
-                __m256 g[NT][V];
-                for (int t = 0; t < NT; ++t)
-                    for (int v = 0; v < V; ++v) g[t][v] = z;
-                while (mask) {
-                    const int j = std::countr_zero(mask);
-                    mask &= mask - 1;
-                    const uint8_t* cp = cols + (size_t) j * col_stride;
-                    const int col = cg * 32 + j;
-                    __m256 a[NT];
-                    for (int t = 0; t < NT; ++t) a[t] = _mm256_set1_ps(ff[t][col]);
-                    if constexpr (RP == 64) {
-                        const __m128i q0 = _mm_loadu_si128((const __m128i*) cp);
-                        const __m128i q1 = _mm_loadu_si128((const __m128i*) (cp + 16));
-                        const __m128i wq[4] = {
-                            _mm_shuffle_epi8(values, _mm_and_si128(q0, m4b)),
-                            _mm_shuffle_epi8(values, _mm_and_si128(q1, m4b)),
-                            _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q0, 4), m4b)),
-                            _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q1, 4), m4b))};
-                        // Constant indices let the compiler keep all eight group sums in registers.
-                        static_assert(NT == 1);
-                        const auto add = [&](int v) {
-                            const __m256 wv = cvt8(wq[v >> 1], v & 1);
-                            g[0][v] = _mm256_fmadd_ps(wv, a[0], g[0][v]);
-                        };
-                        add(0); add(1); add(2); add(3);
-                        add(4); add(5); add(6); add(7);
-                    } else {
-                        const __m128i q = _mm_loadu_si128((const __m128i*) (cp + b0));
-                        __m128i nib = hi_half ? _mm_srli_epi16(q, 4) : q;
-                        const __m128i w0 = _mm_shuffle_epi8(values, _mm_and_si128(nib, m4b));
-                        __m128i w1 = w0;
-                        if constexpr (RP == 32) {
-                            const __m128i q1 = _mm_loadu_si128((const __m128i*) (cp + b0 + 16));
-                            nib = hi_half ? _mm_srli_epi16(q1, 4) : q1;
-                            w1 = _mm_shuffle_epi8(values, _mm_and_si128(nib, m4b));
-                        }
-                        for (int v = 0; v < V; ++v) {
-                            const __m256 wv = cvt8(v < 2 ? w0 : w1, v & 1);
-                            for (int t = 0; t < NT; ++t) g[t][v] = _mm256_fmadd_ps(wv, a[t], g[t][v]);
+                const uint8_t* cols = g_ptr + (size_t) n_embd * kHalves + ch_byte;
+                for (int half = 0; half < kHalves; ++half) {
+                    uint32_t mask = !NV ? masks[ai] : half ? masks[ai] & 0xffff0000u : masks[ai] & 0xffffu;
+                    if (mask == 0) continue;
+                    __m256 g[NT][V];
+                    for (int t = 0; t < NT; ++t)
+                        for (int v = 0; v < V; ++v) g[t][v] = z;
+                    while (mask) {
+                        const int j = std::countr_zero(mask);
+                        mask &= mask - 1;
+                        const uint8_t* cp = cols + (size_t) j * col_stride;
+                        const int col = cg * 32 + j;
+                        __m256 a[NT];
+                        for (int t = 0; t < NT; ++t) a[t] = _mm256_set1_ps(ff[t][col]);
+                        if constexpr (RP == 64) {
+                            const __m128i q0 = _mm_loadu_si128((const __m128i*) cp);
+                            const __m128i q1 = _mm_loadu_si128((const __m128i*) (cp + 16));
+                            const __m128i wq[4] = {
+                                _mm_shuffle_epi8(values, _mm_and_si128(q0, m4b)),
+                                _mm_shuffle_epi8(values, _mm_and_si128(q1, m4b)),
+                                _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q0, 4), m4b)),
+                                _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q1, 4), m4b))};
+                            // Constant indices let the compiler keep all eight group sums in registers.
+                            static_assert(NT == 1);
+                            const auto add = [&](int v) {
+                                const __m256 wv = cvt8(wq[v >> 1], v & 1);
+                                g[0][v] = _mm256_fmadd_ps(wv, a[0], g[0][v]);
+                            };
+                            add(0); add(1); add(2); add(3);
+                            add(4); add(5); add(6); add(7);
+                        } else {
+                            const __m128i q = _mm_loadu_si128((const __m128i*) (cp + b0));
+                            __m128i nib = hi_half ? _mm_srli_epi16(q, 4) : q;
+                            const __m128i w0 = _mm_shuffle_epi8(values, _mm_and_si128(nib, m4b));
+                            __m128i w1 = w0;
+                            if constexpr (RP == 32) {
+                                const __m128i q1 = _mm_loadu_si128((const __m128i*) (cp + b0 + 16));
+                                nib = hi_half ? _mm_srli_epi16(q1, 4) : q1;
+                                w1 = _mm_shuffle_epi8(values, _mm_and_si128(nib, m4b));
+                            }
+                            for (int v = 0; v < V; ++v) {
+                                const __m256 wv = cvt8(v < 2 ? w0 : w1, v & 1);
+                                for (int t = 0; t < NT; ++t) g[t][v] = _mm256_fmadd_ps(wv, a[t], g[t][v]);
+                            }
                         }
                     }
-                }
-                const uint8_t* sc = g_ptr + (size_t) r_base + (size_t) p;
-                for (int v = 0; v < V; ++v) {
-                    const __m256 s = e8m0_half_8(sc + 8 * v);
-                    for (int t = 0; t < NT; ++t)
-                        _mm256_store_ps(acc[t] + 8 * v, _mm256_fmadd_ps(g[t][v], s, _mm256_load_ps(acc[t] + 8 * v)));
+                    const uint8_t* sc = g_ptr + (size_t) (half * n_embd + r_base + p);
+                    for (int v = 0; v < V; ++v) {
+                        const __m256 s = NV ? ue4m3_half_8(sc + 8 * v) : e8m0_half_8(sc + 8 * v);
+                        for (int t = 0; t < NT; ++t)
+                            _mm256_store_ps(acc[t] + 8 * v, _mm256_fmadd_ps(g[t][v], s, _mm256_load_ps(acc[t] + 8 * v)));
+                    }
                 }
             }
             for (int t = 0; t < NT; ++t) {
                 float* dst = out[t] + r_base + p;
-                for (int v = 0; v < V; ++v) _mm256_storeu_ps(dst + 8 * v, _mm256_load_ps(acc[t] + 8 * v));
+                for (int v = 0; v < V; ++v) {
+                    const __m256 y = _mm256_load_ps(acc[t] + 8 * v);
+                    _mm256_storeu_ps(dst + 8 * v, NV ? _mm256_mul_ps(y, _mm256_set1_ps(sd)) : y);
+                }
             }
+        }
+    }
+}
+
+template <bool NV>
+void sparse_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, float sd, const float* const* ff, int nt, float* const* out,
+                 int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
+    for (int t = 0; t < nt; t += 4) {
+        switch (nt - t) {
+            case 1: rows<1, 64, NV>(w_colmajor, n_embd, n_ff, sd, ff + t, out + t, r0, r1); break;
+            case 2: rows<2, 32, NV>(w_colmajor, n_embd, n_ff, sd, ff + t, out + t, r0, r1); break;
+            case 3: rows<3, 16, NV>(w_colmajor, n_embd, n_ff, sd, ff + t, out + t, r0, r1); break;
+            default: rows<4, 16, NV>(w_colmajor, n_embd, n_ff, sd, ff + t, out + t, r0, r1); break;
         }
     }
 }
@@ -187,15 +218,11 @@ void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float*
 
 void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                 float* const* out, int r0, int r1) {
-    if (nt <= 0 || r0 >= r1) return;
-    for (int t = 0; t < nt; t += 4) {
-        switch (nt - t) {
-            case 1: rows<1, 64>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-            case 2: rows<2, 32>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-            case 3: rows<3, 16>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-            default: rows<4, 16>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
-        }
-    }
+    sparse_rows<false>(w_colmajor, n_embd, n_ff, 1.f, ff, nt, out, r0, r1);
+}
+void nvfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, float sd, const float* const* ff, int nt,
+                                float* const* out, int r0, int r1) {
+    sparse_rows<true>(w_colmajor, n_embd, n_ff, sd, ff, nt, out, r0, r1);
 }
 
 }  // namespace basalt::kernels::cpu

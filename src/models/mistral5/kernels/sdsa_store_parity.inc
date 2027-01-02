@@ -1,12 +1,14 @@
 // Compare four independent, strided cache destinations against the original per-segment launches.
-void test_store_batch(KvFmt fmt) {
+// `dot`: a one-head indexer's inputs, one query row a row and no norms.
+void test_store_batch(KvFmt fmt, bool dot = false) {
     constexpr int R = 16, H = 4, D = kSdsaHeadDim, Q = H * kIdxDim, K = kIdxDim + H, ld = 2 * D + 32;
+    const int q_row = dot ? kIdxDim : Q;
     const auto input = seeded_uniform(R * ld, -2, 2, 67);
     auto* kv = dev(input);
     auto* q = dev(seeded_uniform(R * Q, -2, 2, 68));
     auto* kw = dev(seeded_uniform(R * K, -2, 2, 69));
-    auto* kn = dev(seeded_uniform(kIdxDim, 0.5f, 1.5f, 70));
-    auto* kb = dev(seeded_uniform(kIdxDim, -0.1f, 0.1f, 71));
+    auto* kn = dot ? nullptr : dev(seeded_uniform(kIdxDim, 0.5f, 1.5f, 70));
+    auto* kb = dot ? nullptr : dev(seeded_uniform(kIdxDim, -0.1f, 0.1f, 71));
     const int cs = (int) kv_row_bytes(fmt) + 32, is = kIdxRowBytes + 16;
     constexpr int slots = 4, cells = slots * R;
     auto* expected = zeros<uint8_t>(cells * (cs + is));
@@ -31,7 +33,7 @@ void test_store_batch(KvFmt fmt) {
             const int slot = (r + rows) % slots;
             SdsaCache c{expected + slot * R * cs, expected + cells * cs + slot * R * is, fmt, cs, is};
             kv_store(kv + r * ld, kv + r * ld + D, ld, p + r, 1, c, nullptr);
-            idx_prepare(q + r * Q, kw + r * K, K, kn, kb, 1e-6f, p + r, 1, H, 0.125f, c, ref + r * Q, ref + R * Q + r * H, nullptr);
+            idx_prepare(q + r * q_row, kw + r * K, K, kn, kb, 1e-6f, p + r, 1, H, 0.125f, c, ref + r * Q, ref + R * Q + r * H, nullptr);
         }
         const auto store = [&] {
             sdsa_store_batch(kv, ld, q, kw, K, kn, kb, 1e-6f, p, rows, H, 0.125f, layout, t, t + rows, got, got + R * Q, nullptr);

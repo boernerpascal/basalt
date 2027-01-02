@@ -172,6 +172,7 @@ void test_gdp() {
         for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
     }
     expect(test_conv_prompt(), "prompt convolution, gate, history and strided scan");
+    expect(test_decay_floor(), "a floor under the decays");
     {   // a batch window's segments in one launch each (gdp_conv_prep_segs, gdp_scan_segs): each segment the bits of its own
         // window's calls on its own buffers
         const int row0[2] = {0, 16}, rows[2] = {16, R - 16};

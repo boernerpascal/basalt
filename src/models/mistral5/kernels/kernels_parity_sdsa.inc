@@ -12,6 +12,7 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
 
 void test_sdsa(KvFmt fmt) {
     test_store_batch(fmt);
+    test_store_batch(fmt, true);
     const char* tag = fmt == KvFmt::Fp8 ? "fp8" : "int8";
     const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
     const int64_t ld = 2 * D + 32;

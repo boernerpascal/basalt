@@ -122,6 +122,50 @@ inline void gdp_scan_fp64_ref(const std::vector<float>& proj, int64_t ld, const 
     for (std::thread& th : ths) th.join();
 }
 
+// A floor under the decays: in every kernel that makes them, the floorless bits with the small ones raised to it.
+inline bool test_decay_floor() {
+    bool ok = true;
+    for (int taps : {3, 4}) {
+        GdpShape s;
+        s.conv = taps;
+        const int r = 40, c = s.conv_cols(), p = c + s.out_cols(), a = s.heads * (1 + s.n + s.rec_n()), made = s.heads * (1 + s.n);
+        const auto x = seeded_uniform((size_t) r * p, -1, 1, 81), h = seeded_uniform((size_t) (taps - 1) * c, -1, 1, 82);
+        const auto ab = seeded_uniform((size_t) r * a, -6, 6, 83);
+        auto *w = dev(seeded_uniform((size_t) c * taps, -0.5f, 0.5f, 84)), *al = dev(seeded_uniform(s.heads, -1, 2, 85));
+        auto *dt = dev(seeded_uniform(s.heads, -1, 1, 86)), *conv = zeros<float>((size_t) r * c), *plain = dev(ab);
+        gdp_prep(conv, plain, a, al, dt, r, s, nullptr);
+        auto want = host(plain, ab.size());
+        s.decay_floor = std::exp(-1.5f);
+        size_t raised = 0;
+        for (int i = 0; i < r; ++i)
+            for (int j = 0; j < s.heads; ++j)
+                if (float& d = want[(size_t) i * a + j]; d < s.decay_floor) d = s.decay_floor, ++raised;
+        ok &= raised > 50 && raised < (size_t) r * s.heads;
+        const auto same = [&](const float* got) {
+            const auto g = host(got, ab.size());
+            for (int i = 0; i < r; ++i) ok &= std::memcmp(g.data() + (size_t) i * a, want.data() + (size_t) i * a, made * sizeof(float)) == 0;
+        };
+        auto *one = dev(ab), *window = dev(ab), *prompt = dev(ab), *raw = dev(ab), *segs = zeros<float>(ab.size());
+        auto *proj = dev(x), *state = dev(h), *hist = zeros<float>(s.history_floats(r)), *in = zeros<float>((size_t) r * c);
+        gdp_prep(conv, one, a, al, dt, r, s, nullptr);
+        same(one);
+        gdp_conv_prep(proj, p, w, state, r, s, conv, nullptr, window, a, al, dt, nullptr);
+        same(window);
+        GdpSeg sg{state, in, conv, segs, nullptr, nullptr, 0, r}, *d_sg = nullptr;
+        cudaMalloc((void**) &d_sg, sizeof sg);
+        cudaMemcpy(d_sg, &sg, sizeof sg, cudaMemcpyHostToDevice);
+        gdp_conv_prep_segs(proj, p, w, r, s, raw, a, al, dt, d_sg, 1, GdpOff{}, nullptr);
+        same(segs);
+        gdp_conv_prompt(proj, p, w, state, r, s, hist, prompt, a, al, dt, nullptr);
+        same(prompt);
+        std::printf("decay floor, %d taps: %zu of %d decays raised, %s\n", taps, raised, r * s.heads, ok ? "the same in every kernel" : "DIFFER");
+        for (void* v : {(void*) w, (void*) al, (void*) dt, (void*) conv, (void*) plain, (void*) one, (void*) window, (void*) prompt, (void*) raw,
+                        (void*) segs, (void*) proj, (void*) state, (void*) hist, (void*) in, (void*) d_sg})
+            cudaFree(v);
+    }
+    return ok;
+}
+
 inline bool test_conv_prompt() {
     bool ok = true;
     for (int taps = 2; taps <= 9; ++taps) {

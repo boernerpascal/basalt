@@ -109,6 +109,8 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
+// DOT: one head scored by the plain dot product, as the heads q, -q, 0 and 0 (idx_prepare).
+template <bool DOT = false>
 __device__ void idx_prepare_stage(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
                                   const float* __restrict__ kn, const float* __restrict__ kb, float eps,
                                   const int32_t* __restrict__ pos, int heads, float head_scale,
@@ -122,13 +124,15 @@ __device__ void idx_prepare_stage(const float* __restrict__ q, const float* __re
             v[i] = x[lane + 32 * i];
             s += v[i];
         }
-        const float mean = warp_sum(s) / (float) kIdxDim;
-        float var = 0.f;
+        if constexpr (!DOT) {
+            const float mean = warp_sum(s) / (float) kIdxDim;
+            float var = 0.f;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) var += (v[i] - mean) * (v[i] - mean);
-        const float inv = 1.0f / sqrtf(warp_sum(var) / (float) kIdxDim + eps);
+            for (int i = 0; i < 4; ++i) var += (v[i] - mean) * (v[i] - mean);
+            const float inv = 1.0f / sqrtf(warp_sum(var) / (float) kIdxDim + eps);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = (v[i] - mean) * inv * kn[lane + 32 * i] + kb[lane + 32 * i];
+            for (int i = 0; i < 4; ++i) v[i] = (v[i] - mean) * inv * kn[lane + 32 * i] + kb[lane + 32 * i];
+        }
         uint8_t* row = idx + (size_t) pos[r] * cs;
         const float sc = fp8_group(v, row, lane);
         if (lane == 0) *reinterpret_cast<float*>(row + kIdxDim) = sc;
@@ -136,11 +140,12 @@ __device__ void idx_prepare_stage(const float* __restrict__ q, const float* __re
     }
     const int h = w - 1;
     if (h >= heads) return;
-    const float* x = q + ((size_t) r * heads + h) * kIdxDim;
+    const float* x = q + (DOT ? (size_t) r : (size_t) r * heads + h) * kIdxDim;
+    const float sign = h == 0 ? 1.0f : h == 1 ? -1.0f : 0.0f;   // DOT's heads
     float v[4], a = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        v[i] = x[lane + 32 * i];
+        v[i] = DOT ? sign * x[lane + 32 * i] : x[lane + 32 * i];
         a = fmaxf(a, fabsf(v[i]));
     }
     const float s = pow2_scale(warp_max(a));
@@ -148,7 +153,7 @@ __device__ void idx_prepare_stage(const float* __restrict__ q, const float* __re
     float* o = qf + ((size_t) r * heads + h) * kIdxDim;
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[lane + 32 * i] = from_e4m3(to_e4m3(v[i] * inv));
-    if (lane == 0) qw[(size_t) r * heads + h] = kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
+    if (lane == 0) qw[(size_t) r * heads + h] = DOT ? sign * s : kw[(size_t) r * ld_kw + kIdxDim + h] * s * head_scale;
 }
 
 __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
@@ -159,14 +164,22 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
     idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, qf, qw);
 }
 
+__global__ void idx_prepare_dot_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
+                                       const int32_t* __restrict__ pos, int heads, uint8_t* __restrict__ idx, int64_t cs,
+                                       float* __restrict__ qf, float* __restrict__ qw) {
+    bk::pdl_wait();
+    idx_prepare_stage<true>(q, kw, ld_kw, nullptr, nullptr, 0.f, pos, heads, 1.f, idx, cs, qf, qw);
+}
+
 // Both stages index the inputs by blockIdx.x. The second grid dimension selects the output table.
+template <bool DOT>
 __global__ void store_batch_kernel(const float* kv, int64_t ld, const float* q, const float* kw, int64_t ld_kw,
                                    const float* kn, const float* kb, float eps, const int32_t* pos, int heads,
                                    float scale, int64_t cs, int64_t is, int fmt, uint8_t* const* row_kv,
                                    uint8_t* const* row_idx, float* qf, float* qw, int32_t* const* row_tail_tags) {
     bk::pdl_wait();
     if (blockIdx.y) {
-        idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, scale, row_idx[blockIdx.x], is, qf, qw);
+        idx_prepare_stage<DOT>(q, kw, ld_kw, kn, kb, eps, pos, heads, scale, row_idx[blockIdx.x], is, qf, qw);
     } else if (threadIdx.x < 128) {
         kv_store_stage(kv, kv + kSdsaHeadDim, ld, pos, row_kv[blockIdx.x], cs, fmt,
                        row_tail_tags ? row_tail_tags[blockIdx.x] : nullptr);
@@ -536,6 +549,13 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
                  void* stream) {
     if (rows <= 0) return;
     if (heads > kIdxMaxHeads) basalt::throw_runtime("mistral5 idx_prepare: too many indexer heads");
+    if (!k_norm) {
+        if (heads != 0 && heads != kIdxHeads) basalt::throw_runtime("mistral5 idx_prepare: a one-head indexer takes four");
+        bk::launch_pdl(idx_prepare_dot_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, pos,
+                       heads, c.idx, idx_stride(c), qf, qw);
+        check("idx_prepare");
+        return;
+    }
     bk::launch_pdl(idx_prepare_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, k_norm,
                    k_bias, eps, pos, heads, head_scale, c.idx, idx_stride(c), qf, qw);
     check("idx_prepare");
@@ -548,7 +568,7 @@ void sdsa_store_batch(const float* kv, int64_t ld, const float* q, const float* 
     if (rows <= 0) return;
     if (heads > kIdxMaxHeads) basalt::throw_runtime("mistral5 sdsa_store_batch: too many indexer heads");
     const int threads = std::max(128, 32 * (heads + 1));
-    bk::launch_pdl(store_batch_kernel, dim3(rows, 2), dim3(threads), 0, (cudaStream_t) stream, kv, ld, q, kw, ld_kw,
+    bk::launch_pdl(k_norm ? store_batch_kernel<false> : store_batch_kernel<true>, dim3(rows, 2), dim3(threads), 0, (cudaStream_t) stream, kv, ld, q, kw, ld_kw,
                    k_norm, k_bias, eps, pos, heads, head_scale, kv_stride(layout), idx_stride(layout), (int) layout.fmt,
                    row_kv, row_idx, qf, qw, row_tail_tags);
     check("sdsa_store_batch");

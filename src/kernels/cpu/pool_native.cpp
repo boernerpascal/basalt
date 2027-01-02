@@ -125,8 +125,13 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         const float* ff[MAXT];
         for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
         static const bool avx512 = cpu_avx512_novbmi_ok();
-        if (avx512) mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
-        else mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        const uint8_t* down = j.blob + jf.down_off;
+        if (jf.d_type == GGML_TYPE_NVFP4) {
+            float sd;
+            std::memcpy(&sd, j.blob + jf.bytes - jf.tail + 8, 4);
+            (avx512 ? nvfp4_512_sparse_down_rows : nvfp4_256_sparse_down_rows)(down, (int) jf.n_embd, (int) jf.n_ff, sd, ff, j.nt, j.out, r0, r1);
+        } else if (avx512) mxfp4_512_sparse_down_rows(down, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        else mxfp4_256_sparse_down_rows(down, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
         return;
     }
     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {

@@ -53,7 +53,8 @@ float* latent_scales(const void* planes, int64_t rows, int latent) {
 
 // expert_products of NVFP4 experts: both products on the FP4 tensor cores, their activations as two FP4 terms (about 8 bits).
 void expert_products_nvfp4(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs, const unsigned long long* dn_blobs,
-                           const void* lat, int64_t lat_rows, const int32_t* ids, int rows, int64_t max_pairs, float* out, cudaStream_t st) {
+                           const void* lat, int64_t lat_rows, const int32_t* ids, int rows, int64_t max_pairs, float* out, cudaStream_t st,
+                           bool colmajor_down) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     const Fp4Hidden at(g, max_pairs);
     uint8_t* room = static_cast<uint8_t*>(b.xq_h);
@@ -83,6 +84,7 @@ void expert_products_nvfp4(const Geometry& g, const ExpertBufs& b, const unsigne
     dn.a4 = room;
     dn.gs = scales;
     dn.ids = nullptr;
+    dn.colmajor = colmajor_down;
     dn.dst = out;
     dn.dst_ids = b.dst;
     dn.ld_dst = LT;
@@ -222,7 +224,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
                      const float* rw) {
     if (g.expert_type == kTypeNvfp4) {
         if (rw) throw std::runtime_error("mistral5 prompt: NVFP4 experts' rows are not weighted in the product");
-        return expert_products_nvfp4(g, b, up_blobs, dn_blobs, xq_lat, lat_rows, ids, rows, max_pairs, out, st);
+        return expert_products_nvfp4(g, b, up_blobs, dn_blobs, xq_lat, lat_rows, ids, rows, max_pairs, out, st, colmajor_down);
     }
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);

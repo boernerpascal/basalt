@@ -436,18 +436,21 @@ bool ExpertTier::attach(std::string& err) {
     return true;
 }
 
-// Permute every RAM and main-card VRAM home expert's MXFP4 down matrix column-major once before seeding card copies
+// Permute every RAM and main-card VRAM home expert's MXFP4 or NVFP4 down matrix column-major once before seeding card copies
 // so CPU, GPU decode, GPU ext promotions, and prompt staging share one layout with no per-transfer unpermute.
 bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     namespace kc = kernels::cpu;
     if (!s_.sparse_down || !(kc::cpu_avx512_novbmi_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return true;
     if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return true;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
-    const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
+    const bool nv = fmt_[0].d_type == GGML_TYPE_NVFP4;   // every layer in the one format
+    const int type = nv ? GGML_TYPE_NVFP4 : GGML_TYPE_MXFP4;
+    if (nv && s_.n_ff % 64 != 0) return true;
+    const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * (nv ? 18u : 17u);
     for (int l = 0; l < n_layers_; ++l) {
         const kc::NativeFmt& f = fmt_[(size_t) l];
-        if (f.down_sectors || f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
-            f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
+        if (f.down_sectors || f.relu2_cap <= 0.f || f.up_type != type || f.d_type != type || f.tail != (nv ? 16u : 0u) ||
+            f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes + f.tail ||
             s_.layers[(size_t) l].blob_bytes != f.bytes)
             return true;
     }
@@ -489,7 +492,7 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
                 return true;
             }
             cudaError_t ce = core::permute_mxfp4_down_colmajor_batch(dev_downs.data(), (int) dev_downs.size(), s_.n_embd,
-                                                                     s_.n_ff, vram_scratch, scratch_bytes, nullptr);
+                                                                     s_.n_ff, vram_scratch, scratch_bytes, nullptr, nv);
             if (ce == cudaSuccess) ce = cudaStreamSynchronize(nullptr);
             cudaFree(vram_scratch);
             if (ce != cudaSuccess) {
@@ -508,8 +511,8 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
                 for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;)
                     for (int e = 0; e < n_expert_; ++e)
                         if (ram_idx_[(size_t) l * n_expert_ + e] >= 0)
-                            kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd,
-                                                            s_.n_ff);
+                            (nv ? kc::nvfp4_permute_down_colmajor : kc::mxfp4_permute_down_colmajor)(
+                                ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd, s_.n_ff);
             });
         for (std::thread& w : workers) w.join();
     }

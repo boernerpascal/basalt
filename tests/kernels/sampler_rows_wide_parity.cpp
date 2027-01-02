@@ -201,7 +201,7 @@ int main(int argc, char** argv) {
                     same, total, ok ? "ok" : "FAIL");
         failures += !ok;
     }
-    if (V == 262144) {   // compact min_p, nucleus, and bounded top_k samplers with per-row seeds/counters up to 128 rows
+    if (V >= 262144) {   // compact min_p, nucleus, and bounded top_k samplers with per-row seeds/counters up to 128 rows
         const size_t scr_bytes = (size_t) 128 * 3072 * sizeof(float);
         void* d_scr = nullptr;
         const bool scr_ok = cudaMalloc(&d_scr, scr_bytes) == cudaSuccess;

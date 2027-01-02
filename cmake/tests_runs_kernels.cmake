@@ -506,6 +506,8 @@ target_include_directories(sampler_rows_wide_parity PRIVATE ${_gpu_include_direc
 target_link_libraries(sampler_rows_wide_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sampler_rows_wide_parity COMMAND sampler_rows_wide_parity)
 set_tests_properties(sampler_rows_wide_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+basalt_gpu_test(NAME sampler_rows_wide_parity_262272 COMMAND sampler_rows_wide_parity --vocab 262272 --trials 4)   # a fifth tile in the compact sampler
+set_tests_properties(sampler_rows_wide_parity_262272 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # a pick's log probability and the row's likeliest tokens (row_logprobs) against a double CPU reference
 add_executable(logprobs_parity tests/kernels/logprobs_parity.cpp)
 target_include_directories(logprobs_parity PRIVATE ${_gpu_include_directories})

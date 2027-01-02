@@ -35,6 +35,9 @@ constexpr ScaleLut kLut{};
 
 constexpr int kMaxN = 16384;
 constexpr int kMaxT = 8;
+// The pool streams the rows from DRAM, so a row asks for bytes this far ahead of its decode (in bytes), past its own end: the
+// next rows' (kPrefetchAhead of mxfp4_avx2_rows.inc).
+constexpr int kPrefetchAhead = 2048;
 // Signed byte dots and biased dpbusd need no separate sign and magnitude vectors: fuse gate/up across wider groups.
 constexpr int kFusedGuTokens = BASALT_NVFP4_VNNI_INT8 ? 8 : (BASALT_NVFP4_VNNI ? 4 : 2);
 #if !BASALT_NVFP4_VNNI_INT8
@@ -168,7 +171,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBuf* tb, floa
             const __m256i ya = tk.ya, yb = tk.yb;
             const __m256 d = pair_bcast(tb->d0[ib], tb->d1[ib]);
             const auto row = [&](int k) {
-                if (ib + 4 < nb) _mm_prefetch((const char*) (w[k] + ib + 4), _MM_HINT_T0);
+                _mm_prefetch((const char*) (w[k] + ib) + kPrefetchAhead, _MM_HINT_T0);
                 const Blk b = decode(w[k] + ib);
                 const __m256i pa = _mm256_dpbssd_epi32(_mm256_setzero_si256(), b.wa, ya);
                 const __m256i pb = _mm256_dpbssd_epi32(_mm256_setzero_si256(), b.wb, yb);
@@ -183,7 +186,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBuf* tb, floa
     for (int ib = 0; ib < nb; ++ib) {
         Blk b[R];
         for (int k = 0; k < R; ++k) {
-            if (ib + 4 < nb) _mm_prefetch((const char*) (w[k] + ib + 4), _MM_HINT_T0);
+            _mm_prefetch((const char*) (w[k] + ib) + kPrefetchAhead, _MM_HINT_T0);
             b[k] = decode(w[k] + ib);
         }
         const size_t base = (size_t) ib * NT;

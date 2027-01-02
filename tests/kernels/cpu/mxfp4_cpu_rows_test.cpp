@@ -514,8 +514,10 @@ void random_mxfp4(std::vector<uint8_t>& w, std::mt19937& rng) {
     }
 }
 
-void random_nvfp4(std::vector<uint8_t>& w, std::mt19937& rng) {
-    for (size_t i = 0; i < w.size(); ++i) w[i] = i % 36 < 4 ? (uint8_t) (rng() % 16 == 0 ? rng() % 8 : 0x28 + rng() % 0x20) : (uint8_t) rng();
+// `subnormal`: one scale in 16 is below the normal E4M3 values (a checkpoint has hardly any).
+void random_nvfp4(std::vector<uint8_t>& w, std::mt19937& rng, bool subnormal) {
+    for (size_t i = 0; i < w.size(); ++i)
+        w[i] = i % 36 < 4 ? (uint8_t) (subnormal && rng() % 16 == 0 ? rng() % 8 : 0x28 + rng() % 0x20) : (uint8_t) rng();
 }
 
 // The sparse down rows of one format and instruction set; `sd`: an NVFP4 matrix's scale.
@@ -546,7 +548,7 @@ int check_sparse_down(int H, int FF, bool nv = false) {
     const size_t dn_row = ggml_row_size(type, FF);
     std::vector<uint8_t> w_dn(dn_row * H);
     std::mt19937 rng(2026 + H);
-    nv ? random_nvfp4(w_dn, rng) : random_mxfp4(w_dn, rng);
+    nv ? random_nvfp4(w_dn, rng, true) : random_mxfp4(w_dn, rng);
     // the column-major layout: a byte-exact round trip
     std::vector<uint8_t> w_perm = w_dn;
     (nv ? cpu::nvfp4_permute_down_colmajor : cpu::mxfp4_permute_down_colmajor)(w_perm.data(), H, FF);
@@ -687,7 +689,7 @@ void bench_sparse_down(int H, int FF, int threads, bool nv = false) {
     const size_t dn_bytes = dn_row * H;
     std::mt19937 rng(7);
     std::vector<uint8_t> dn_arena((size_t) n_exp * dn_bytes);
-    nv ? random_nvfp4(dn_arena, rng) : random_mxfp4(dn_arena, rng);
+    nv ? random_nvfp4(dn_arena, rng, false) : random_mxfp4(dn_arena, rng);
     std::vector<uint8_t> dn_perm = dn_arena;
     for (int e = 0; e < n_exp; ++e) (nv ? cpu::nvfp4_permute_down_colmajor : cpu::mxfp4_permute_down_colmajor)(dn_perm.data() + (size_t) e * dn_bytes, H, FF);
     std::vector<std::vector<uint8_t>> h_q8(T, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, FF)));

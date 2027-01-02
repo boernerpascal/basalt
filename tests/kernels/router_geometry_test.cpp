@@ -45,7 +45,7 @@ struct Dev {
 
 double score(double x, RouterGate g) {
     if (g == RouterGate::SqrtSoftplus) return std::sqrt(std::log1p(std::exp(x)));
-    if (g == RouterGate::Sigmoid) return 1.0 / (1.0 + std::exp(-x));
+    if (g == RouterGate::Sigmoid || g == RouterGate::SigmoidLogitBias) return 1.0 / (1.0 + std::exp(-x));
     return x;
 }
 
@@ -60,10 +60,11 @@ Pick host_pick(const float* logits, const float* bias, const RouterArgs& a) {
     std::vector<double> s(n), b(n);
     for (int e = 0; e < n; ++e) {
         s[e] = std::isnan(logits[e]) ? 0.0 : score(logits[e], a.gate);
-        // Softmax ranks the FP32 sum of logit and bias. Two sums can tie even when
+        // Softmax and SigmoidLogitBias rank the FP32 sum of logit and bias. Two sums can tie even when
         // their FP64 values differ. Keep the unbiased weight calculation in FP64.
         const float offset = bias ? bias[e] : 0.f;
-        const double rank = a.gate == RouterGate::Softmax ? logits[e] + offset : s[e] + offset;
+        const bool on_logit = a.gate == RouterGate::Softmax || a.gate == RouterGate::SigmoidLogitBias;
+        const double rank = on_logit ? logits[e] + offset : s[e] + offset;
         b[e] = std::isnan(logits[e]) ? -INFINITY : rank;
     }
     std::vector<int> idx(n);
@@ -99,6 +100,37 @@ void compare(const char* what, int n_expert, int k, int gate, bool has_bias, int
             ++g_bad;
         }
     }
+}
+
+// The bias on the logit: another choice than with the bias on the score, the same weights rule; ties and NaNs as ever.
+bool test_logit_bias() {
+    constexpr int NE = 512, K = 10, T = 70;
+    RouterArgs a;
+    a.n_expert = NE, a.k = K, a.gate = RouterGate::SigmoidLogitBias, a.weight_scale = 3.16f;
+    std::mt19937 rng(872);
+    std::normal_distribution<float> nrm(0.f, 1.f);
+    std::vector<float> l((size_t) T * NE), bias(NE);
+    for (float& v : l) v = 2.f * nrm(rng) - 3.f;
+    for (float& v : bias) v = 0.4f * nrm(rng);
+    std::fill_n(l.data() + NE, NE, 0.25f);   // a row that only the bias ranks
+    l[2 * NE + 7] = l[2 * NE + 300] = NAN;
+    Dev<float> dl(l), db(bias), dw((size_t) T * K);
+    Dev<int32_t> di((size_t) T * K);
+    const long before = g_bad;
+    int moved = 0;
+    for (const float* b : {(const float*) nullptr, (const float*) bias.data()})
+        for (int n : {1, 5, T}) {
+            router_select(dl.p, b ? db.p : nullptr, n, a, di.p, dw.p, nullptr);
+            if (cudaGetLastError() != cudaSuccess) return false;
+            std::vector<Pick> want;
+            for (int t = 0; t < n; ++t) want.push_back(host_pick(&l[(size_t) t * NE], b, a));
+            compare("logit bias", NE, K, (int) a.gate, b != nullptr, n, di.down((size_t) n * K), dw.down((size_t) n * K), want, false);
+            RouterArgs on_score = a;
+            on_score.gate = RouterGate::Sigmoid;
+            for (int t = 0; b && t < n; ++t) moved += host_pick(&l[(size_t) t * NE], b, on_score).ids != want[t].ids;
+        }
+    std::printf("bias on the logit: %s, %d rows chosen otherwise than with the bias on the score\n", g_bad == before ? "ok" : "FAIL", moved);
+    return g_bad == before && moved > 20;
 }
 
 // The 512-expert sigmoid route, including a repeated token at a different offset and a tied row.
@@ -252,7 +284,7 @@ int main() {
         std::printf("router_geometry_test: no CUDA device, skipped\n");
         return 77;
     }
-    if (!test_select() || !bf16_logits()) return 1;
+    if (!test_select() || !test_logit_bias() || !bf16_logits()) return 1;
     // A bias smaller than half an ulp leaves the eighth place tied. One ulp breaks the tie.
     {
         constexpr int NE = 384, K = 8;

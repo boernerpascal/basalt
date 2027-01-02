@@ -707,6 +707,14 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
         basalt::throw_invalid("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     const int n_thread = (a.n_expert + 31) & ~31;   // whole warps; the generic kernel pads the experts past n_expert
+    if (a.gate == RouterGate::SigmoidLogitBias) {
+        if (a.n_expert != 512 || a.k != 10 || a.prior > 0.0f)
+            basalt::throw_invalid("router_select: a bias on the logit takes 10 of 512 experts and no prior");
+        launch_pdl(router_select_kernel<false, true, true>, dim3(n_tokens), dim3(512), 0, st, logits, bias, a.n_expert, a.k,
+                   a.weight_scale, (int) a.gate, ids, weights, a.held, 0.0f);
+        if (!stream) cudaStreamSynchronize(nullptr);
+        return;
+    }
     if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, a.prior);

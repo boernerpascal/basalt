@@ -31,7 +31,8 @@ cudaError_t copy_spans_sm(const SpanCopy* copies, int count, cudaStream_t stream
 /// Permutes `count` row-major MXFP4 W_down device matrices (`downs[0..count)`, each `[n_embd][n_ff]`) in-place
 /// into the column-major sparse layout (`kernels::cpu::mxfp4_permute_down_colmajor`), using `scratch` of at least one
 /// matrix's bytes (`n_embd * (n_ff / 32) * 17`). Batches up to `min(64, scratch_bytes / down_bytes)` per launch.
+/// `nvfp4`: NVFP4 matrices of `n_embd * (n_ff / 32) * 18` bytes into `kernels::cpu::nvfp4_permute_down_colmajor`'s layout.
 cudaError_t permute_mxfp4_down_colmajor_batch(uint8_t* const* downs, int count, int n_embd, int n_ff, uint8_t* scratch,
-                                              size_t scratch_bytes, cudaStream_t stream);
+                                              size_t scratch_bytes, cudaStream_t stream, bool nvfp4 = false);
 
 }  // namespace basalt::core

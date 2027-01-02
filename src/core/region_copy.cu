@@ -63,22 +63,29 @@ struct PermuteBatch {
     uint8_t* ptrs[kLaunchSpans] = {};
 };
 
-// Permutes one row-major MXFP4 W_down matrix [n_embd][n_ff] into a column-major destination (`dst`).
-// Layout matches kernels::cpu::mxfp4_permute_down_colmajor bit for bit: per group cg in [0, n_ff / 32), n_embd E8M0
-// scale bytes followed by 32 columns of (n_embd / 2) nibble bytes.
-__device__ inline void permute_mxfp4_down_stage(uint8_t* __restrict__ dst_blob, const uint8_t* __restrict__ src,
-                                                int n_embd, int n_ff, int cg) {
+// Permutes one row-major MXFP4 or NVFP4 (NV) W_down matrix [n_embd][n_ff] into a column-major destination (`dst`).
+// Layout matches kernels::cpu::mxfp4_permute_down_colmajor and nvfp4_permute_down_colmajor bit for bit: per group cg in
+// [0, n_ff / 32), n_embd scale bytes (NV: two such rows, a scale for each half of the group's columns) followed by 32
+// columns of (n_embd / 2) nibble bytes.
+template<bool NV>
+__device__ inline void permute_down_stage(uint8_t* __restrict__ dst_blob, const uint8_t* __restrict__ src,
+                                          int n_embd, int n_ff, int cg) {
+    constexpr int kScales = NV ? 2 : 1;
     const int n_groups = n_ff >> 5;
     const int n_chunks = n_embd >> 6;
-    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t group_bytes = (size_t) n_embd * (16u + kScales);
     const size_t col_stride = (size_t) (n_embd >> 1);
-    const size_t row_bytes = (size_t) n_groups * 17u;
+    const size_t row_bytes = (size_t) n_groups * (16u + kScales);
+    // the group's scales and its 16 code bytes in a row: an MXFP4 block of 17 bytes, or half an NVFP4 block of 36
+    const size_t sc_off = NV ? (size_t) (cg >> 1) * 36u + (size_t) (cg & 1) * 2u : (size_t) cg * 17u;
+    const size_t q_off = NV ? (size_t) (cg >> 1) * 36u + 4u + (size_t) (cg & 1) * 16u : sc_off + 1u;
     uint8_t* __restrict__ dst = dst_blob + (size_t) cg * group_bytes;
 
-    for (int r = threadIdx.x; r < n_embd; r += kThreads)
-        dst[r] = src[(size_t) r * row_bytes + (size_t) cg * 17u];
+    for (int h = 0; h < kScales; ++h)
+        for (int r = threadIdx.x; r < n_embd; r += kThreads)
+            dst[h * n_embd + r] = src[(size_t) r * row_bytes + sc_off + (size_t) h];
 
-    uint8_t* __restrict__ cols = dst + (size_t) n_embd;
+    uint8_t* __restrict__ cols = dst + (size_t) n_embd * kScales;
     __shared__ uint8_t smem[32][33];
     for (int ch = 0; ch < n_chunks; ++ch) {
         const int r_lo_base = ch * 64;
@@ -88,8 +95,8 @@ __device__ inline void permute_mxfp4_down_stage(uint8_t* __restrict__ dst_blob, 
             const int idx = threadIdx.x + p * kThreads;
             const int k = idx >> 4;
             const int m = idx & 15;
-            const uint8_t vlo = src[(size_t) (r_lo_base + k) * row_bytes + (size_t) cg * 17u + 1u + (size_t) m];
-            const uint8_t vhi = src[(size_t) (r_hi_base + k) * row_bytes + (size_t) cg * 17u + 1u + (size_t) m];
+            const uint8_t vlo = src[(size_t) (r_lo_base + k) * row_bytes + q_off + (size_t) m];
+            const uint8_t vhi = src[(size_t) (r_hi_base + k) * row_bytes + q_off + (size_t) m];
             smem[m][k] = (uint8_t) ((vlo & 0x0Fu) | ((vhi & 0x0Fu) << 4));
             smem[m + 16][k] = (uint8_t) (((vlo >> 4) & 0x0Fu) | (vhi & 0xF0u));
         }
@@ -98,17 +105,18 @@ __device__ inline void permute_mxfp4_down_stage(uint8_t* __restrict__ dst_blob, 
             const int idx = threadIdx.x + p * kThreads;
             const int m_col = idx >> 5;
             const int k = idx & 31;
-            cols[(size_t) m_col * col_stride + ch_off + (size_t) k] = smem[m_col][k];
-            cols[(size_t) (m_col + 16) * col_stride + ch_off + (size_t) k] = smem[m_col + 16][k];
+            const int lo = NV ? m_col + (m_col & 8) : m_col, hi = lo + (NV ? 8 : 16);   // code byte m_col's two columns
+            cols[(size_t) lo * col_stride + ch_off + (size_t) k] = smem[m_col][k];
+            cols[(size_t) hi * col_stride + ch_off + (size_t) k] = smem[m_col + 16][k];
         }
         __syncthreads();
     }
 }
 
-__global__ void __launch_bounds__(kThreads) permute_mxfp4_down_kernel(PermuteBatch b, uint8_t* scratch, int n_embd,
-                                                                      int n_ff) {
-    const size_t down_bytes = (size_t) n_embd * (size_t) (n_ff >> 5) * 17u;
-    permute_mxfp4_down_stage(scratch + (size_t) blockIdx.y * down_bytes, b.ptrs[blockIdx.y], n_embd, n_ff, blockIdx.x);
+template<bool NV>
+__global__ void __launch_bounds__(kThreads) permute_down_kernel(PermuteBatch b, uint8_t* scratch, int n_embd, int n_ff) {
+    const size_t down_bytes = (size_t) n_embd * (size_t) (n_ff >> 5) * (NV ? 18u : 17u);
+    permute_down_stage<NV>(scratch + (size_t) blockIdx.y * down_bytes, b.ptrs[blockIdx.y], n_embd, n_ff, blockIdx.x);
 }
 
 template<bool GATHER>
@@ -172,12 +180,12 @@ cudaError_t copy_spans_sm(const SpanCopy* copies, int count, cudaStream_t stream
 }
 
 cudaError_t permute_mxfp4_down_colmajor_batch(uint8_t* const* downs, int count, int n_embd, int n_ff, uint8_t* scratch,
-                                              size_t scratch_bytes, cudaStream_t stream) {
+                                              size_t scratch_bytes, cudaStream_t stream, bool nvfp4) {
     if (count <= 0) return cudaSuccess;
-    if (!downs || !scratch || n_embd <= 0 || n_ff <= 0 || (n_embd % 64) != 0 || (n_ff % 32) != 0)
+    if (!downs || !scratch || n_embd <= 0 || n_ff <= 0 || (n_embd % 64) != 0 || (n_ff % (nvfp4 ? 64 : 32)) != 0)
         return cudaErrorInvalidValue;
     const int n_groups = n_ff / 32;
-    const size_t down_bytes = (size_t) n_embd * (size_t) n_groups * 17u;
+    const size_t down_bytes = (size_t) n_embd * (size_t) n_groups * (nvfp4 ? 18u : 17u);
     const size_t batch_cap = std::min<size_t>((size_t) kLaunchSpans, scratch_bytes / down_bytes);
     if (batch_cap == 0) return cudaErrorInvalidValue;
     int i = 0;
@@ -191,8 +199,9 @@ cudaError_t permute_mxfp4_down_colmajor_batch(uint8_t* const* downs, int count, 
             ++pb.n;
         }
         if (pb.n == 0) break;
-        permute_mxfp4_down_kernel<<<dim3((unsigned) n_groups, (unsigned) pb.n), kThreads, 0, stream>>>(pb, scratch,
-                                                                                                       n_embd, n_ff);
+        const dim3 grid((unsigned) n_groups, (unsigned) pb.n);
+        if (nvfp4) permute_down_kernel<true><<<grid, kThreads, 0, stream>>>(pb, scratch, n_embd, n_ff);
+        else permute_down_kernel<false><<<grid, kThreads, 0, stream>>>(pb, scratch, n_embd, n_ff);
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
         if (const cudaError_t e = copy_spans_sm(cp, pb.n, stream); e != cudaSuccess) return e;
     }

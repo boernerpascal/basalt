@@ -259,34 +259,39 @@ int main(int argc, char** argv) {
     test_round_trip(700);
     test_restore();
     test_copy_spans_sm();
-    // Permute 3 matrices (including Mistral 5's 768x2048 shape) using a 2-slot scratch buffer to exercise batching.
-    {
+    // Permute 3 matrices (including Mistral 5's 768x2048 shape), MXFP4 then NVFP4, using a 2-slot scratch buffer to exercise batching.
+    for (const bool nv : {false, true}) {
         constexpr int n_embd = 768;
         constexpr int n_ff = 2048;
         constexpr int count = 3;
         constexpr int n_groups = n_ff / 32;
-        constexpr size_t down_bytes = (size_t) n_embd * n_groups * 17u;
+        const size_t S = nv ? 2 : 1;   // a row's scales in a group of 32 columns
+        const size_t down_bytes = (size_t) n_embd * n_groups * (16u + S);
         std::vector<uint8_t> h_src(count * down_bytes);
         for (size_t i = 0; i < h_src.size(); ++i) h_src[i] = (uint8_t) ((i * 73u + 19u) & 0xffu);
         std::vector<uint8_t> ref = h_src;
         for (int b = 0; b < count; ++b) {
             std::vector<uint8_t> orig(ref.begin() + (size_t) b * down_bytes, ref.begin() + (size_t) (b + 1) * down_bytes);
             uint8_t* dst = ref.data() + (size_t) b * down_bytes;
-            const size_t group_bytes = (size_t) n_embd * 17u;
+            const size_t group_bytes = (size_t) n_embd * (16u + S);
             const size_t col_stride = (size_t) (n_embd >> 1);
-            const size_t row_bytes = (size_t) n_groups * 17u;
+            const size_t row_bytes = (size_t) n_groups * (16u + S);
             for (int cg = 0; cg < n_groups; ++cg) {
                 uint8_t* g_dst = dst + (size_t) cg * group_bytes;
-                uint8_t* cols = g_dst + (size_t) n_embd;
-                for (int r = 0; r < n_embd; ++r) g_dst[r] = orig[(size_t) r * row_bytes + (size_t) cg * 17u];
+                uint8_t* cols = g_dst + S * n_embd;
+                const size_t sc = nv ? (size_t) (cg / 2) * 36u + (size_t) (cg % 2) * 2u : (size_t) cg * 17u;
+                const size_t q = nv ? (size_t) (cg / 2) * 36u + 4u + (size_t) (cg % 2) * 16u : sc + 1u;
+                for (size_t h = 0; h < S; ++h)
+                    for (int r = 0; r < n_embd; ++r) g_dst[h * n_embd + (size_t) r] = orig[(size_t) r * row_bytes + sc + h];
                 for (int ch = 0; ch < n_embd / 64; ++ch) {
                     for (int k = 0; k < 32; ++k) {
-                        const uint8_t* b_lo = orig.data() + (size_t) (ch * 64 + k) * row_bytes + (size_t) cg * 17u + 1u;
-                        const uint8_t* b_hi = orig.data() + (size_t) (ch * 64 + 32 + k) * row_bytes + (size_t) cg * 17u + 1u;
+                        const uint8_t* b_lo = orig.data() + (size_t) (ch * 64 + k) * row_bytes + q;
+                        const uint8_t* b_hi = orig.data() + (size_t) (ch * 64 + 32 + k) * row_bytes + q;
                         for (int m = 0; m < 16; ++m) {
-                            cols[(size_t) m * col_stride + (size_t) ch * 32u + (size_t) k] =
+                            const int lo = nv ? m + m / 8 * 8 : m, hi = lo + (nv ? 8 : 16);   // byte m's two columns
+                            cols[(size_t) lo * col_stride + (size_t) ch * 32u + (size_t) k] =
                                 (uint8_t) ((b_lo[m] & 0x0Fu) | ((b_hi[m] & 0x0Fu) << 4));
-                            cols[(size_t) (m + 16) * col_stride + (size_t) ch * 32u + (size_t) k] =
+                            cols[(size_t) hi * col_stride + (size_t) ch * 32u + (size_t) k] =
                                 (uint8_t) (((b_lo[m] >> 4) & 0x0Fu) | (b_hi[m] & 0xF0u));
                         }
                     }
@@ -299,11 +304,11 @@ int main(int argc, char** argv) {
         cuda_check(cudaMalloc(&d_scr, 2 * down_bytes));
         cuda_check(cudaMemcpy(d_buf, h_src.data(), count * down_bytes, cudaMemcpyHostToDevice));
         uint8_t* ptrs[count] = {d_buf, d_buf + down_bytes, d_buf + 2 * down_bytes};
-        cuda_check(permute_mxfp4_down_colmajor_batch(ptrs, count, n_embd, n_ff, d_scr, 2 * down_bytes, nullptr));
+        cuda_check(permute_mxfp4_down_colmajor_batch(ptrs, count, n_embd, n_ff, d_scr, 2 * down_bytes, nullptr, nv));
         cuda_check(cudaDeviceSynchronize());
         std::vector<uint8_t> got(count * down_bytes);
         cuda_check(cudaMemcpy(got.data(), d_buf, count * down_bytes, cudaMemcpyDeviceToHost));
-        check(got == ref, "gpu mxfp4 down colmajor permute mismatch");
+        check(got == ref, nv ? "gpu nvfp4 down colmajor permute mismatch" : "gpu mxfp4 down colmajor permute mismatch");
         cudaFree(d_scr);
         cudaFree(d_buf);
     }

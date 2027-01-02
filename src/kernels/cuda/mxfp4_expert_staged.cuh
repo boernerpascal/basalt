@@ -223,7 +223,7 @@ __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned 
 // kernel followed by relu2_q8_1_entries_kernel.
 //
 // NV: NVFP4 up rows, a lane taking a sub-block of 16 values where MXFP4's takes half a block, in the same order, and u
-// scaled by the blob's s_up. The sums' order is not native_gu_multi_kernel's: u differs from its rows in the last bits.
+// scaled by the blob's s_up. Here too the bits are those of the two kernels it stands for.
 template<bool NV> constexpr int kHwRow = NV ? 432 : 408;   // a row of 768 values
 
 // Sub-block `h` (0, 1) of 32-value part `kbx` of an NVFP4 row in shared memory, and the activations it meets.

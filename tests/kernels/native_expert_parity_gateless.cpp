@@ -228,17 +228,14 @@ int check_gateless(cudaStream_t s, int type) {
                     basalt::kernels::native_grouped_set_relu2_fused(prev);
                     cudaMemcpy((fused ? on : off).data(), dout, (size_t) n * GH * 4, cudaMemcpyDeviceToHost);
                 }
-                if (nv) {   // (NVFP4's two kernels add in another order, which can turn a q8_1 code)
-                    const std::vector<float> a(on.begin(), on.begin() + (size_t) n * GH), b(off.begin(), off.begin() + (size_t) n * GH);
-                    eq = eq && rel(a, b) < 1e-3;
-                } else eq = eq && std::memcmp(on.data(), off.data(), (size_t) n * GH * 4) == 0;
+                eq = eq && std::memcmp(on.data(), off.data(), (size_t) n * GH * 4) == 0;
                 std::vector<float> got(on.begin(), on.begin() + (size_t) n * GH), want((size_t) n * GH);
                 for (int k = 0; k < n; ++k) std::copy_n(got_c.begin() + (size_t) ent[k] * GH, GH, want.begin() + (size_t) k * GH);
                 worst = std::max(worst, rel(got, want));
                 for (size_t i = 0; i < got.size(); ++i) worst_abs = std::max(worst_abs, (double) std::fabs(got[i] - want[i]));
             }
             std::printf("gateless %s gpu: the fused up + squared ReLU kernel vs the two kernels at 1..13 entries: %s; worst vs the CPU: %.2e relative, %.2e absolute\n",
-                        name, !eq ? "MISMATCH" : nv ? "equal to rounding" : "bitwise equal", worst, worst_abs);
+                        name, eq ? "bitwise equal" : "MISMATCH", worst, worst_abs);
             if (!eq || worst > 2e-2 || cudaGetLastError() != cudaSuccess) ++failures;
             const int32_t w1[2] = {0, 1};   // back to one token, as the microbench below expects
             cudaMemcpy(dstart, w1, 8, cudaMemcpyHostToDevice);

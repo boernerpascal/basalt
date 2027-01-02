@@ -67,7 +67,17 @@ def bf16_to_f32(raw: bytes, shape) -> np.ndarray:
 
 
 class Checkpoint:
-    """Mistral's consolidated release: consolidated-NNNNN-of-NNNNN.safetensors, params.json, tekken.json."""
+    """Mistral's consolidated release: consolidated-NNNNN-of-NNNNN.safetensors, params.json, tekken.json. What the pack takes from
+    the release itself (its names, its settings, its notes) is here, so that another release of the architecture is another reader."""
+    NAME = "Mistral-5-Nano-Preview MXFP4"
+    LICENSE = ("mistral-5-ecosystem-open-weight-license", "Mistral 5 Ecosystem Open-Weight License")
+    SETTINGS = {"params_sha256": "params.json", "tekken_sha256": "tekken.json"}   # the files whose hashes the pack records
+    NOTES = {
+        "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
+        "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
+        "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
+    }
+    block_scales = True   # the release stores the block-32 scales of the projections it serves as MXFP8
 
     def __init__(self, d):
         self.dir = pathlib.Path(d)
@@ -120,6 +130,22 @@ class Checkpoint:
         p, off, _, _, n = self.t[name]
         return _pread(p, off, n)
 
+    def runs(self, name: str, step: int = ROWS_PER_JOB):
+        """The rows of a matrix where the file holds them, in order: (path, offset, first row, rows), at most `step` rows each."""
+        p, off, _, shape, n = self.t[name]
+        row = n // shape[0]
+        for r0 in range(0, shape[0], step):
+            yield p, off + r0 * row, r0, min(step, shape[0] - r0)
+
+    def sampling(self) -> dict:
+        return {"temp": 1.0, "top_p": 1.0, "min_p": 0.005}
+
+    def tokenizer_kv(self) -> dict:
+        return tokenizer_kv(self)
+
+    def experts(self, g: "Geometry") -> "Experts":
+        return Experts(self, g)
+
 
 class Geometry:
     def __init__(self, prm: dict):
@@ -132,12 +158,16 @@ class Geometry:
         moe, gdp, dsa = prm["moe"], prm["gdp"], prm["dsa"]
         if not moe.get("shortcut_moe_pos1") or not moe.get("expert_latent_rms_norm"):
             raise S.ConvertError("params.json: a shortcut latent MoE is expected")
-        if moe.get("renorm_strategy") != "NORMALIZED_SIGMOID" or moe.get("router_bias_space") != "score":
-            raise S.ConvertError("params.json: sigmoid routing with a score-space bias is expected")
+        self.router_bias = moe.get("router_bias_space")   # the selection's bias is added to the sigmoid score or to the logit
+        if moe.get("renorm_strategy") != "NORMALIZED_SIGMOID" or self.router_bias not in ("score", "logit"):
+            raise S.ConvertError("params.json: sigmoid routing with a score-space or logit-space bias is expected")
         if gdp.get("output_gate") != "mamba2" or gdp["n_qk_heads"] != gdp["n_v_heads"]:
             raise S.ConvertError("params.json: GDP with a mamba2 output gate and n_qk_heads == n_v_heads is expected")
-        if (gdp.get("decay") or {}).get("activation") != "softplus" or (gdp.get("decay") or {}).get("lower_bound"):
-            raise S.ConvertError("params.json: a softplus GDP decay without a lower bound is expected")
+        decay = gdp.get("decay") or {}
+        bound = decay.get("lower_bound")   # of a token's log decay; None: none
+        if decay.get("activation") != "softplus" or (bound is not None and not bound < 0):
+            raise S.ConvertError("params.json: a softplus GDP decay is expected, with a negative lower bound or none")
+        self.decay_clamp = 0.0 if bound is None else -float(bound)
         sharing = dsa.get("sharing")
         if sharing and any(s not in ("off", "full") for s in sharing.split(",")):
             raise S.ConvertError("params.json: dsa.sharing other than off/full")
@@ -170,7 +200,8 @@ class Geometry:
         self.gdp_v = int(gdp["v_head_dim"])
         self.gdp_n = int(gdp["num_householder"])
         self.gdp_conv = int(gdp["conv_kernel_size"])
-        self.idx_heads = int(dsa["n_heads"])
+        self.idx_dot = dsa["n_heads"] is None   # one head whose score is the plain dot product: no norms, no head weights
+        self.idx_heads = 1 if self.idx_dot else int(dsa["n_heads"])
         self.idx_dim = int(dsa["head_dim"])
         self.vocab = int(prm["vocab_size"])
         self.mtp = prm.get("mtp") or {}
@@ -179,6 +210,7 @@ class Geometry:
             raise S.ConvertError(f"params.json: mtp.n_layers is {layers}, expected at most 1")
         if layers == 0:
             self.mtp = {}
+        self.mtp_shortcut = bool(self.mtp.get("shortcut_moe", True))   # its experts read the block's input, before the attention
 
 
 def _f32(ck, name):
@@ -276,6 +308,7 @@ class Plan:
 
     def mx(self, name, srcs, rows, cols, own=False):
         """MXFP8 from BF16: the release's qscale_weight when it has one (own=False), else the computed scales."""
+        own = own or not self.ck.block_scales
         for s, r in zip(srcs, rows):
             self.ck.need(s, "BF16", [r, cols])
             if not own:
@@ -289,6 +322,9 @@ class Plan:
                 [q_rows, g.head_dim, g.head_dim], H)
         self.mx(b + "attn_out", [a + "wo.weight"], [H], q_rows)
         self.mx(b + "idx_q", [a + "indexer.wq_b.weight"], [g.idx_heads * g.idx_dim], H)
+        if g.idx_dot:
+            self.bf16(b + "idx_kw", a + "indexer.wk.weight", [g.idx_dim, H])
+            return
         self.bf16_cat(b + "idx_kw", [a + "indexer.wk.weight", a + "indexer.weights_proj.weight"],
                       [g.idx_dim, g.idx_heads], H, pad_to=16)
         self.f32(b + "idx_q_norm", a + "indexer.q_input_norm.weight", [H])
@@ -301,7 +337,8 @@ class Plan:
         if wide:
             self.port(b + "ffn", p + "ffn_connection")
             self.f32(b + "moe_read", p + "shortcut_moe_reader.read_logit", [3])
-        self.f32(b + "moe_norm", p + "shortcut_moe_pre_norm.weight", [H])
+        if wide or g.mtp_shortcut:
+            self.f32(b + "moe_norm", p + "shortcut_moe_pre_norm.weight", [H])
         self.bf16(b + "moe_router", p + "gate.weight", [g.n_expert, H])
         self.f32(b + "moe_router_bias", p + "router_biases", [g.n_expert])
         self.bf16(b + "moe_lat_down", p + "routed_expert_down_proj.weight", [g.latent, H])
@@ -338,11 +375,11 @@ class Plan:
         return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
 
     def mx_jobs(self, spec):
-        _, srcs, rows, cols, own = spec
-        for s, r in zip(srcs, rows):
-            for r0 in range(0, r, ROWS_PER_JOB):
-                yield ("mx", self.ck.t[s], self.ck.t.get(s.replace(".weight", ".qscale_weight")) if not own else None,
-                       r0, min(r, r0 + ROWS_PER_JOB), cols)
+        _, srcs, _, cols, own = spec
+        for s in srcs:
+            sc = None if own else self.ck.t[s.replace(".weight", ".qscale_weight")]
+            for path, off, r0, n in self.ck.runs(s):
+                yield ("mx", (path, off), None if sc is None else (sc[0], sc[1] + r0 * (cols // 32) * 4), n, cols)
 
 
 @contextlib.contextmanager
@@ -369,13 +406,9 @@ def _job(args):
                 out.append(mxfp4_rows(codes, scales).tobytes())
         return b"".join(out)
     if kind == "mx":
-        _, (wp, woff, _, wshape, _), sc, r0, r1, cols = args
-        w = bf16_to_f32(_pread(wp, woff + r0 * cols * 2, (r1 - r0) * cols * 2), [r1 - r0, cols])
-        s = None
-        if sc is not None:
-            sp, soff, _, _, _ = sc
-            s = np.frombuffer(_pread(sp, soff + r0 * (cols // 32) * 4, (r1 - r0) * (cols // 32) * 4), "<f4")
-            s = s.reshape(r1 - r0, cols // 32)
+        _, place, scales, n, cols = args
+        w = bf16_to_f32(_pread(*place, n * cols * 2), [n, cols])
+        s = None if scales is None else np.frombuffer(_pread(*scales, n * (cols // 32) * 4), "<f4").reshape(n, cols // 32)
         try:
             return mxfp8_scaled(w, s)
         except S.ConvertError as e:
@@ -385,6 +418,8 @@ def _job(args):
 
 class Experts:
     """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml MXFP4."""
+    TYPE = MXFP4
+    job = staticmethod(_job)
 
     def __init__(self, ck: Checkpoint, g: Geometry):
         self.ck, self.g = ck, g
@@ -406,7 +441,7 @@ class Experts:
     def layout_text(self) -> bytes:
         head = (f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {self.g.n_expert}, total {self.total}; "
                 f"blob [up | down], no gate)\n")
-        return (head + "".join(f"{l} {MXFP4} {MXFP4} {o} {b}\n" for l, o, b in self.layers)).encode()
+        return (head + "".join(f"{l} {self.TYPE} {self.TYPE} {o} {b}\n" for l, o, b in self.layers)).encode()
 
     def jobs(self):
         g = self.g
@@ -504,8 +539,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
     moe, gdp, dsa = prm["moe"], prm["gdp"], prm["dsa"]
     wr = prm["residual"]["wide_residual"]
     kv = {"general.architecture": ARCH, "general.type": "model", "general.name": name,
-          "general.license": "mistral-5-ecosystem-open-weight-license",
-          "general.sampling.temp": C.f32(1.0), "general.sampling.top_p": C.f32(1.0), "general.sampling.min_p": C.f32(0.005)}
+          "general.license": ck.LICENSE[0], **{f"general.sampling.{k}": C.f32(v) for k, v in ck.sampling().items()}}
     kv.update({
         A + "block_count": len(g.pattern),
         A + "layer_pattern": g.pattern,
@@ -538,9 +572,18 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
         A + "activation_clamp": C.f32(prm["squared_relu_tanh_clamp_scale"]),
         A + "nextn_predict_layers": int(g.mtp.get("n_layers", 0)) if g.mtp else 0,
         A + "nextn_depth": int(g.mtp.get("depth", 0)) if g.mtp else 0,
-        "general.file_type": MXFP4,
+        "general.file_type": ck.experts(g).TYPE,
         "general.quantization_version": 2,
     })
+    # the switches Nemotron 4 sets otherwise; a pack without them means what it always meant
+    if g.idx_dot:
+        kv[A + "attention.indexer.scoring"] = "dot"
+    if g.router_bias != "score":
+        kv[A + "expert_router_bias_space"] = g.router_bias
+    if g.decay_clamp:
+        kv[A + "gdp.decay_clamp"] = C.f32(g.decay_clamp)
+    if g.mtp and not g.mtp_shortcut:
+        kv[A + "nextn_shortcut"] = False
     if vision:
         ve = prm["vision_encoder"]
         kv.update({
@@ -556,8 +599,16 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
             A + "vision.image_break_token_id": int(ve["image_break_token_id"]),
             A + "vision.image_end_token_id": int(ve["image_end_token_id"]),
         })
-    kv.update(tokenizer_kv(ck))
+    kv.update(ck.tokenizer_kv())
     return kv
+
+
+def release(d) -> Checkpoint:
+    """The reader of a release directory: Mistral's consolidated files, or NVIDIA's Hugging Face layout of Nemotron 4."""
+    if (pathlib.Path(d) / "params.json").is_file():
+        return Checkpoint(d)
+    import checkpoint_nemotron4
+    return checkpoint_nemotron4.Checkpoint(d)
 
 
 def build(a, Job, fingerprint, die) -> None:
@@ -567,11 +618,11 @@ def build(a, Job, fingerprint, die) -> None:
         die(f"{out} exists (use --force to overwrite)")
     vision = not a.no_vision
     try:
-        ck = Checkpoint(a.checkpoint)
+        ck = release(a.checkpoint)
         g = Geometry(ck.params)
         plan = Plan(ck, g, vision)
-        experts = Experts(ck, g)
-        name = a.name or "Mistral-5-Nano-Preview MXFP4"
+        experts = ck.experts(g)
+        name = a.name or ck.NAME
         kv = model_kv(ck, g, name, vision)
     except S.ConvertError as e:
         die(str(e))
@@ -586,7 +637,7 @@ def build(a, Job, fingerprint, die) -> None:
                 job.file(f"tokenizer/{p.name}", p)
 
             def expert_chunks():
-                for blob in S.bounded_imap(pool, _job, experts.jobs(), 8):
+                for blob in S.bounded_imap(pool, experts.job, experts.jobs(), 8):
                     if isinstance(blob, str):
                         raise S.ConvertError(blob)
                     yield blob
@@ -623,15 +674,12 @@ def build(a, Job, fingerprint, die) -> None:
                              "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck.files],
                 "gguf_kv": kv,
                 "tensors": tens,
-                "license": {"name": "Mistral 5 Ecosystem Open-Weight License"},
+                "license": {"name": ck.LICENSE[1]},
                 "params": ck.params,
                 "checkpoint": {
                     "dir": pathlib.Path(a.checkpoint).name,
-                    "params_sha256": hashlib.sha256((ck.dir / "params.json").read_bytes()).hexdigest(),
-                    "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),
-                    "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
-                    "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
-                    "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
+                    **{key: hashlib.sha256((ck.dir / f).read_bytes()).hexdigest() for key, f in ck.SETTINGS.items()},
+                    **ck.NOTES,
                 },
             }
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))

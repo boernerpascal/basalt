@@ -42,7 +42,7 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
     meta = json.loads(m.read("meta"))
     if meta.get("arch") != M.ARCH:
         raise S.ConvertError(f"{pack}: arch {meta.get('arch')!r}, not {M.ARCH}")
-    ck = M.Checkpoint(checkpoint)
+    ck = M.release(checkpoint)
     print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; release {len(ck.files)} shards, {len(ck.t)} tensors")
     for n in m.names():
         off, size = m.section(n)
@@ -61,17 +61,17 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
             bad(f"{p.name}: differs from the source the pack records")
     for name in have:
         bad(f"{name}: a source of the pack the release lacks")
-    for key, f in (("params_sha256", "params.json"), ("tekken_sha256", "tekken.json")):
+    for key, f in ck.SETTINGS.items():
         if meta["checkpoint"][key] != hashlib.sha256((ck.dir / f).read_bytes()).hexdigest():
             bad(f"{f}: differs from the one the pack was built from")
     if meta.get("params") != ck.params:
-        bad("meta.params differs from params.json")
+        bad("meta.params differs from the release's settings")
 
     # the tensor table against the plan
     g = M.Geometry(ck.params)
     vision = any(n.startswith("v.") for n in meta["tensors"])
     plan = M.Plan(ck, g, vision)
-    experts = M.Experts(ck, g)
+    experts = ck.experts(g)
     if [i[0] for i in plan.items] != list(meta["tensors"]):
         bad("the tensor table's names or order differ from the release's plan")
     kv = M.model_kv(ck, g, meta["name"], vision)
@@ -98,7 +98,7 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
             if m.read(f"tokenizer/{p.name}") != p.read_bytes():
                 bad(f"tokenizer/{p.name}: differs from the release's")
         at = eoff
-        for blob in S.bounded_imap(pool, M._job, experts.jobs(), 8):
+        for blob in S.bounded_imap(pool, experts.job, experts.jobs(), 8):
             if isinstance(blob, str):
                 raise S.ConvertError(blob)
             same("experts", blob, emap, at) or bad_stop(problems)

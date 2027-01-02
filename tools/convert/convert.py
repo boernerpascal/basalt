@@ -751,7 +751,8 @@ def main():
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
         if a.trunk:
             ap.error("--trunk goes with an inkling2 checkpoint")
-        if (Path(a.checkpoint) / "params.json").is_file() and (Path(a.checkpoint) / "tekken.json").is_file():
+        if checkpoint_model_type(Path(a.checkpoint)) == "nemotron4" or \
+                ((Path(a.checkpoint) / "params.json").is_file() and (Path(a.checkpoint) / "tekken.json").is_file()):
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
             import checkpoint_mistral5 as M5

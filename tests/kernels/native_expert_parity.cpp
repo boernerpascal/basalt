@@ -53,7 +53,8 @@ int main(int argc, char** argv) {
     } else if (mode == "--gemma4") {
         failures += check_gemma4(gpu());
     } else if (mode == "--gateless") {
-        failures += check_gateless(gpu());
+        failures += check_gateless(gpu(), GGML_TYPE_MXFP4);
+        failures += check_gateless(gpu(), GGML_TYPE_NVFP4);
         failures += check_down_colmajor(gpu());
         for (int i = 2; i < argc; ++i)
             if (std::string(argv[i]) == "--down-sparse") failures += bench_down_sparse(gpu());

@@ -293,7 +293,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
   # Gemma 4's GELU experts, NVFP4 and MXFP8 (the padded down), CPU tier and GPU against a double reference
   basalt_gpu_test(NAME native_expert_parity_gemma4 COMMAND native_expert_parity --gemma4)
-  basalt_gpu_test(NAME native_expert_parity_gateless COMMAND native_expert_parity --gateless)   # gateless squared-ReLU MXFP4 experts, CPU tier and GPU
+  basalt_gpu_test(NAME native_expert_parity_gateless COMMAND native_expert_parity --gateless)   # gateless squared-ReLU MXFP4 and NVFP4 experts, CPU tier and GPU
   # a second card's activation quantizer against the main card's, and the expert's rows from each
   basalt_gpu_test(NAME native_expert_parity_lead_peer COMMAND native_expert_parity --lead-peer)
   set_tests_properties(native_expert_parity_lead_peer PROPERTIES TIMEOUT 300)

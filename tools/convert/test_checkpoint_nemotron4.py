@@ -209,7 +209,7 @@ class TestNemotron4Pack(unittest.TestCase):
             up, down = self.written[prefix]["up_proj"], self.written[prefix]["down_proj"]
             for e in range(4):
                 want = nvfp4_rows(up[0][e], up[1][e]).tobytes() + nvfp4_rows(down[0][e], down[1][e]).tobytes() + \
-                    np.array([0, up[2][e], down[2][e], 0], "<f4").tobytes()
+                    np.array([up[2][e], up[2][e], down[2][e], 0], "<f4").tobytes()
                 at = (l * 4 + e) * blob
                 self.assertEqual(raw[at:at + blob], want, f"{prefix} expert {e}")
 

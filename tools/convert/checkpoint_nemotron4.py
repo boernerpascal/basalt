@@ -9,7 +9,8 @@ file only translates:
              go Householder step by step with the heads inside; Mistral's go head by head with the steps inside. The image
              encoder's queries and keys hold the two channels of a rotary pair half a head apart; Mistral's are neighbours
   experts    Model Optimizer's NVFP4, one tensor a projection with the experts first, kept as NVFP4 blocks (type 40): codes and
-             scales unchanged, the FP32 scales in the blob's tail
+             scales unchanged, the FP32 scales in the blob's tail. The up matrix's stands there twice, as gate and as up: the
+             card's kernels run an expert without a gate as two halves of one
 
 Needs numpy.
 """
@@ -315,7 +316,7 @@ class Checkpoint(M.Checkpoint):
 
 
 def _expert_job(args):
-    """Blobs of a run of experts: [up | down] as NVFP4 blocks and the FP32 tail {0, up, down, 0}."""
+    """Blobs of a run of experts: [up | down] as NVFP4 blocks and the FP32 tail {up, up, down, 0}."""
     label, n, parts = args
     got = []
     for (wp, woff), (sp, soff), scales, rows, cols in parts:
@@ -329,7 +330,7 @@ def _expert_job(args):
     out = []
     for e in range(n):
         out += [nvfp4_rows(codes[e], fine[e]).tobytes() for codes, fine, _ in got]
-        out.append(np.array([0.0, got[0][2][e], got[1][2][e], 0.0], dtype="<f4").tobytes())
+        out.append(np.array([got[0][2][e], got[0][2][e], got[1][2][e], 0.0], dtype="<f4").tobytes())
     return b"".join(out)
 
 

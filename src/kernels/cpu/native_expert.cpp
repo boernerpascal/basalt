@@ -393,7 +393,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.down_off = f.up_off;
         u.n_ff = u.n_ffk = f.n_embd;
         u.n_embd = f.n_ff;
-        u.tail = 0;
+        u.bytes -= 4;   // (NVFP4's tail: s_up stands 4 bytes before s_down, which the down rows take)
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
         for (int t = 0; t < nt; ++t)

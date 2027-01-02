@@ -54,11 +54,13 @@ struct Dense {
         for (const char* k : {"_read", "_write", "_retain"}) add(b + port + k);
     }
     void sdsa(const std::string& b) {
-        for (const char* n : {"attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) add(b + n);
+        for (const char* n : {"attn_qkv", "attn_out", "idx_q", "idx_kw"}) add(b + n);
+        if (!pk.geo.idx_dot)
+            for (const char* n : {"idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"}) add(b + n);
     }
     void moe(const std::string& b) {
-        for (const char* n : {"moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"})
-            add(b + n);
+        if (b != "mtp." || pk.geo.mtp_shortcut) add(b + "moe_norm");
+        for (const char* n : {"moe_router_bias", "moe_lat_norm", "moe_router", "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down"}) add(b + n);
     }
 };
 

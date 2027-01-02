@@ -4,6 +4,7 @@
 #include "basalt/model/pack_json.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 
 namespace basalt::models::mistral5 {
@@ -93,6 +94,16 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.clamp = (float) num("activation_clamp");
     g.mtp_layers = (int) opt("nextn_predict_layers", 0);
     g.mtp_depth = (int) opt("nextn_depth", 0);
+    // the switches a pack names only where they differ from Mistral 5's (Nemotron 4)
+    const auto named = [&](const char* s, const char* value, bool& on) {
+        const Json* j = kv->get(std::string("mistral5.") + s);
+        on = j && j->is_string() && j->s == value;
+        if (j && !on && missing.empty()) missing = std::string("mistral5.") + s + " as \"" + value + "\"";
+    };
+    named("attention.indexer.scoring", "dot", g.idx_dot);
+    named("expert_router_bias_space", "logit", g.router_logit_bias);
+    if (const double c = opt("gdp.decay_clamp", 0); c > 0) g.gdp.decay_floor = (float) std::exp(-c);
+    if (const Json* j = kv->get("mistral5.nextn_shortcut")) g.mtp_shortcut = j->is_number() ? j->num() != 0 : j->b;
     if (kv->get("mistral5.vision.block_count")) {
         g.vision = true;
         g.v_layers = (int) num("vision.block_count");
@@ -110,6 +121,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!missing.empty()) {
         err = path + ": meta.gguf_kv lacks " + missing;
         return false;
+    }
+    if (g.idx_dot) {
+        if (g.idx_heads != 1) {
+            err = path + ": an indexer scored by the dot product has one head";
+            return false;
+        }
+        g.idx_heads = 4;
     }
     int n_moe = 0;
     if (!parse_pattern(g.pattern, g.blocks, n_moe, err)) return false;

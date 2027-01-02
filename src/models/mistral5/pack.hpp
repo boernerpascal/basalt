@@ -38,15 +38,21 @@ struct Geometry {
     // SDSA
     int n_head = 16, head_dim = 256, idx_heads = 4, idx_dim = 128, top_k = 2048;
     float idx_eps = 1e-6f;
+    bool idx_dot = false;          ///< a one-head indexer scored by the plain dot product: no norms, no head weights; idx_heads is
+                                   ///< the four its scores' kernels take (idx_prepare)
+    int64_t idx_rows() const { return idx_dot ? idx_dim : (int64_t) idx_heads * idx_dim; }   ///< the query projection's
     // GDP
     GdpShape gdp;
     // the wide residual
     float max_forget = 0.1f;
     // MoE
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_latent = 0, n_moe = 0;
+    int expert_type = kTypeMxfp4;     ///< every routed expert's two matrices: MXFP4, or NVFP4 with the scales in the blob's tail
     float routed_scale = 1.f, clamp = 16.f;
+    bool router_logit_bias = false;   ///< the choice's bias is added to the logit, not to its sigmoid
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
+    bool mtp_shortcut = true;      ///< the block's experts read its input, before the attention; else the state after it
     // vision
     bool vision = false;
     int v_layers = 0, v_width = 0, v_ff = 0, v_heads = 0, v_patch = 0, v_image = 0, v_merge = 0;

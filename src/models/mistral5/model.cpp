@@ -247,14 +247,14 @@ bool Mistral5Model::ports(const std::string& b, const char* port, core::LoadPlan
 bool Mistral5Model::sdsa(const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err) {
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim;
-    const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
+    const int64_t kw_rows = g.idx_dot ? g.idx_dim : ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
     return mx8(b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err) && mx8(b + "attn_out", E, qd, reads, file, w.out, err) &&
-           mx8(b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
+           mx8(b + "idx_q", g.idx_rows(), E, reads, file, w.idx_q, err) &&
            bf16(b + "idx_kw", kw_rows, E, reads, file, w.idx_kw, err) &&
-           (w.q_norm = small(b + "idx_q_norm", (uint64_t) E, reads, file, err)) &&
-           (w.q_norm_b = small(b + "idx_q_norm_b", (uint64_t) E, reads, file, err)) &&
-           (w.k_norm = small(b + "idx_k_norm", (uint64_t) g.idx_dim, reads, file, err)) &&
-           (w.k_norm_b = small(b + "idx_k_norm_b", (uint64_t) g.idx_dim, reads, file, err));
+           (g.idx_dot || ((w.q_norm = small(b + "idx_q_norm", (uint64_t) E, reads, file, err)) &&
+                          (w.q_norm_b = small(b + "idx_q_norm_b", (uint64_t) E, reads, file, err)) &&
+                          (w.k_norm = small(b + "idx_k_norm", (uint64_t) g.idx_dim, reads, file, err)) &&
+                          (w.k_norm_b = small(b + "idx_k_norm_b", (uint64_t) g.idx_dim, reads, file, err))));
 }
 
 bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err) {
@@ -263,7 +263,8 @@ bool Mistral5Model::moe(const std::string& b, int layer, core::LoadPlan& reads, 
     w.layer = layer;
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
-    return (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err)) &&
+    const bool own_input = layer < g.n_moe || g.mtp_shortcut;   // else the experts read the shared expert's
+    return (!own_input || (w.norm = small(b + "moe_norm", (uint64_t) E, reads, file, err))) &&
            (w.bias = small(b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
            bf16(b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
@@ -297,6 +298,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer && !tensor)
         return fail("a second card runs in --gpu-mode peer or --gpu-mode tensor");
+    if (tensor && (g.idx_dot || g.router_logit_bias || g.gdp.decay_floor > 0.f || !g.mtp_shortcut))
+        return fail("this model does not run in --gpu-mode tensor");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;

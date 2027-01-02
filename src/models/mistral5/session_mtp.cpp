@@ -115,13 +115,14 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
         embed_rows(m_.embedding(), tok, rows, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? b.dr.hin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, b.dr.cat, stream_);
         mx8(w, mt.eh, b.dr.cat, rows, b.dr.x);
-        bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
         // the routed experts read the block's input before its mixer: with a peer card the route goes first on this
         // stream and the card's own experts run beside the mixer and the shared expert on the side stream (hiding the
-        // peer wait), merged after them; on one card there is no peer wait to hide
-        const bool fork = m_.experts()->off_card() && m_.experts()->peer();
-        if (fork) {
-            const int32_t* ids = moe_route(w, mt.moe, w.xr, rows, false);
+        // peer wait), merged after them; on one card there is no peer wait to hide. Without the block's shortcut they read
+        // the shared expert's input, and run beside that one alone
+        const bool fork = m_.experts()->off_card() && m_.experts()->peer(), early = g_.mtp_shortcut;
+        const float* routed_in = early ? w.xr : w.xf;
+        const auto beside = [&] {
+            const int32_t* ids = moe_route(w, mt.moe, routed_in, rows, false);
             cudaEventRecord(fork_ev_, stream_);
             cudaStreamWaitEvent(side_, fork_ev_, 0);
             std::swap(stream_, side_);
@@ -131,16 +132,19 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
             }
             std::swap(stream_, side_);
             cudaEventRecord(join_ev_, side_);
-        }
+        };
+        if (early) bk::rms_norm_rows(b.dr.x, mt.moe.norm, rows, E, eps, w.xr, stream_);
+        if (early && fork) beside();
         bk::rms_norm_rows(b.dr.x, mt.attn_norm, rows, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, false, kMtpState);
         bk::add_rms_norm(b.dr.x, w.upd, nullptr, mt.ffn_norm, rows, E, eps, b.dr.res, w.xf, stream_);
+        if (!early && fork) beside();
         window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, rows);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             moe_finish(w, mt.moe, rows, false, w.routed);
         } else {
-            moe(w, mt.moe, w.xr, rows, false, w.routed);
+            moe(w, mt.moe, routed_in, rows, false, w.routed);
         }
         bk::add_rms_norm(w.routed, w.upd, b.dr.res, mt.norm, rows, E, eps, nullptr, w.hn, stream_);
         const Mx8& head = m_.draft_head();
@@ -276,23 +280,31 @@ void Session::draft_chain(int n, int64_t keys) {
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
         mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
-        bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
-        // When step 0 rings RAM experts, route on the main stream first so attention does not delay the doorbell.
+        // The routed experts read the block's input, before its mixer; without the block's shortcut the shared expert's input.
+        const bool early = g_.mtp_shortcut;
         const bool ring = j == 0 && m_.experts()->draft_ram_step0();
-        const int32_t* ids = ring ? moe_route(w, mt.moe, w.xr, 1, true) : nullptr;
-        cudaEventRecord(fork_ev_, stream_);
-        cudaStreamWaitEvent(side_, fork_ev_, 0);
-        std::swap(stream_, side_);
-        {
-            const bk::PdlScope pdl(true, true);
-            if (ring) decode_own(w, mt.moe, 1, ids);
-            else moe_start(w, mt.moe, w.xr, 1, false);
+        const auto beside = [&](const float* routed_in) {
+            // When step 0 rings RAM experts, route on the main stream first so attention does not delay the doorbell.
+            const int32_t* ids = ring ? moe_route(w, mt.moe, routed_in, 1, true) : nullptr;
+            cudaEventRecord(fork_ev_, stream_);
+            cudaStreamWaitEvent(side_, fork_ev_, 0);
+            std::swap(stream_, side_);
+            {
+                const bk::PdlScope pdl(true, true);
+                if (ring) decode_own(w, mt.moe, 1, ids);
+                else moe_start(w, mt.moe, routed_in, 1, false);
+            }
+            std::swap(stream_, side_);
+            cudaEventRecord(join_ev_, side_);
+        };
+        if (early) {
+            bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
+            beside(w.xr);
         }
-        std::swap(stream_, side_);
-        cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
         sdsa(w, mt.sdsa, mtp_cache_, w.xa, 1, pos, keys, w.upd);
         bk::add_rms_norm(ds_.x, w.upd, nullptr, mt.ffn_norm, 1, E, eps, ds_.res, w.xf, stream_);
+        if (!early) beside(w.xf);
         window_mlp(w, mt.moe.sh_up, mt.moe.sh_down, 1);
         cudaStreamWaitEvent(stream_, join_ev_, 0);
         moe_finish(w, mt.moe, 1, ring, w.routed);

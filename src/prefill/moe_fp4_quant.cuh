@@ -54,6 +54,23 @@ __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, in
     }
 }
 
+// plan_blocks' tables [n + 1] cut at expert e, the last with bounds[e] <= half, into [2][n + 1]: each part counted from 0, the other
+// part's experts without tiles or blocks
+__global__ void plan_halves_kernel(const int32_t* __restrict__ bounds, int n, int half, int32_t* __restrict__ tile_off,
+                                   int32_t* __restrict__ blk_off) {
+    const int j = threadIdx.x;
+    int e = 0;
+    for (int hi = n; e < hi;) {
+        const int mid = (e + hi + 1) >> 1;
+        if (bounds[mid] <= half) e = mid; else hi = mid - 1;
+    }
+    const int at = min(j, n), t = tile_off[at], b = blk_off[at], te = tile_off[e], be = blk_off[e];
+    __syncthreads();   // every thread has read the tables it writes over
+    if (j > n) return;
+    tile_off[j] = min(t, te), tile_off[n + 1 + j] = max(t - te, 0);
+    blk_off[j] = min(b, be), blk_off[n + 1 + j] = max(b - be, 0);
+}
+
 __global__ void rebase_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ out) {
     const int i = threadIdx.x;
     if (i <= n) out[i] = bounds[i] - bounds[0];
@@ -226,6 +243,26 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
         uint8_t* ktp = tbase + (int64_t) kt * kAStage;
         *(uint2*) (ktp + rr * 64 + swz(rr, lb)) = make_uint2(w[0], w[1]);
         ktp[kACodeBytes + rr * 8 + (b % 8)] = (uint8_t) sb;
+    }
+}
+
+// 16 values of row rr of a tile, sub-block b of 8 of a 128-column k-tile, as two FP4 terms under the token scale g: the first into
+// the k-tile k1, the rounding of what it leaves into the one after it (quantize_f16_kernel's arithmetic). Overwrites x.
+__device__ __forceinline__ void two_terms(float (&x)[16], float g, uint8_t* k1, int rr, int b) {
+    const float inv_g = 1.0f / g;
+    float m = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) m = fmaxf(m, fabsf(x[j]));
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m * inv_g * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+        const float sd_g = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3))) * g;
+        uint32_t w[2];
+        e2m1_block(x, sd_g > 0.0f ? 1.0f / sd_g : 0.0f, w);
+        if (u == 0) m = e2m1_residual(x, w, sd_g);
+        uint8_t* k = k1 + u * kAStage;
+        *(uint2*) (k + rr * 64 + swz(rr, b * 8)) = make_uint2(w[0], w[1]);
+        k[kACodeBytes + rr * 8 + b] = (uint8_t) sb;
     }
 }
 

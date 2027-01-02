@@ -365,7 +365,50 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
     }
 }
 
-template <bool GATHER, bool SWIGLU>
+// A token scale for every row of h = relu(cap tanh(u / cap))^2: the one a row with a value of cap^2, which bounds h, gets from the
+// quantizers. A sub-block's own E4M3 scale keeps its three bits down to values of cap^2 / 28,672.
+__device__ __forceinline__ float relu2_scale(float cap) { return cap * cap * (1.0f / (6.0f * 448.0f)); }
+
+// RELU2 (run_relu2): the block's outputs, 256 columns of h for the rows of its two tiles, written as the second product's planes.
+// `hs`: the pipeline's shared memory, whose stages are done. The rows' token scales carry the blob's s_down.
+__device__ __forceinline__ void relu2_planes(const GemmArgs& a, const float (&acc)[4][8][4], uint16_t* hs, const int32_t* tok_s,
+                                             const float4 tail, int rb, int64_t tile, int rows, bool live) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warp_m = warp >> 2, warp_n = warp & 3;
+    const int group = lane >> 2, tig = lane & 3;
+    const float cap = a.cu, inv_cap = 1.0f / cap, gh = relu2_scale(cap);
+    const auto relu2 = [&](float u) {
+        float t;
+        asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(u * inv_cap));
+        const float r = fmaxf(cap * t, 0.0f);
+        return r * r;
+    };
+    if (live)
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = warp_m * kTileTokens + mt * 16 + group + 8 * h;
+                const float g = a.gs[tok_s[row]] * tail.y;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const __half2 h2 = __floats2half2_rn(relu2(acc[mt][r][2 * h] * g), relu2(acc[mt][r][2 * h + 1] * g));
+                    *reinterpret_cast<uint32_t*>(hs + row * kRows256 + warp_n * 64 + 8 * r + 2 * tig) = *reinterpret_cast<const uint32_t*>(&h2);
+                }
+            }
+    __syncthreads();
+    uint8_t* planes = reinterpret_cast<uint8_t*>(a.dst_f16);
+    const size_t tile_stride = (size_t) (2 * a.half / kKTile * 2) * kAStage;
+    for (int i = threadIdx.x; i < rows * (kRows256 / 16); i += kThreads) {
+        const int row = i / (kRows256 / 16), b = i % (kRows256 / 16);
+        float x[16];
+        ld16(hs + row * kRows256 + 16 * b, x);
+        two_terms(x, gh, planes + (size_t) (tile + row / kTileTokens) * tile_stride + (size_t) (2 * (2 * rb + b / 8)) * kAStage,
+                  row % kTileTokens, b % 8);
+    }
+    if (rb == 0 && (int) threadIdx.x < rows) a.dst[tile * kTileTokens + threadIdx.x] = gh * tail.z;
+}
+
+template <bool GATHER, bool SWIGLU, bool RELU2 = false>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
@@ -476,6 +519,12 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
             }
         }
         if (has_next) __syncthreads();
+    }
+    if constexpr (RELU2) {
+        __syncthreads();   // every warp has read its last stage
+        relu2_planes(a, acc, reinterpret_cast<uint16_t*>(smem), tok_s, *(const float4*) (blob + a.tail_off), rb,
+                     a.tile_off[j] + kBlockTiles * tp, min(cnt - first, kBlockTiles * kTileTokens), live);
+        return;
     }
     if (!live) return;
 

@@ -53,6 +53,13 @@ void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_o
     ck(cudaGetLastError(), "plan blocks");
 }
 
+void plan_halves(const int32_t* bounds, int n, int64_t rows, int32_t* tile_off, int32_t* blk_off, void* stream) {
+    if (n >= 1024) { basalt::log::error("basalt", "prefill fp4: %d experts to plan in two parts", n); core::end_engine(1); }
+    plan_blocks(bounds, n, tile_off, blk_off, stream);
+    plan_halves_kernel<<<1, n / 32 * 32 + 32, 0, (cudaStream_t) stream>>>(bounds, n, (int) (rows / 2), tile_off, blk_off);
+    ck(cudaGetLastError(), "plan halves");
+}
+
 void rebase(const int32_t* bounds, int n, int32_t* out, void* stream) {
     rebase_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(bounds, n, out);
     ck(cudaGetLastError(), "rebase");
@@ -112,6 +119,7 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
         else if (cols == 2048) quantize_kernel<4, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 2816) quantize_kernel<6, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else if (cols == 1536) quantize_kernel<3, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+        else if (cols == 768) quantize_kernel<2, true, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
         else { basalt::log::error("basalt", "prefill fp4: %lld token columns (two terms)", (long long) cols); std::exit(1); }
     } else if (cols == 2560) quantize_kernel<5, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 2048) quantize_kernel<4, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
@@ -143,16 +151,16 @@ template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false> void la
     gemm_kernel<GATHER, SWIGLU, FLAT, TWO><<<grid, kThreads, smem_bytes<TWO ? 2 : 1>(), s>>>(a);
     ck(cudaGetLastError(), "gemm");
 }
-template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid, cudaStream_t s) {
+template <bool GATHER, bool SWIGLU, bool RELU2 = false> void launch256(const GemmArgs& a, dim3 grid, cudaStream_t s) {
     static std::atomic<bool> configured[64];
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
     if (!configured[dev].load(std::memory_order_acquire)) {
-        ck(cudaFuncSetAttribute(gemm_kernel_256<GATHER, SWIGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem256), "smem");
+        ck(cudaFuncSetAttribute(gemm_kernel_256<GATHER, SWIGLU, RELU2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem256), "smem");
         configured[dev].store(true, std::memory_order_release);
     }
-    gemm_kernel_256<GATHER, SWIGLU><<<grid, kThreads, kSmem256, s>>>(a);
+    gemm_kernel_256<GATHER, SWIGLU, RELU2><<<grid, kThreads, kSmem256, s>>>(a);
     ck(cudaGetLastError(), "gemm256");
 }
 
@@ -206,6 +214,21 @@ void run(const Product& p, void* stream) {
                     (unsigned) p.n);
     if (p.swiglu) launch<true, true>(a, grid, (cudaStream_t) stream);
     else launch<false, false>(a, grid, (cudaStream_t) stream);
+}
+
+void run_relu2(const Product& p, float cap, void* a4h, float* gsh, void* stream) {
+    if (p.n <= 0 || p.blocks <= 0) return;
+    if (!p.two || !p.ids || !p.tile_off || !p.blk_off || !(p.base || p.blobs) || p.w_rows % kRows256 || p.w_cols % 64 || !(cap > 0.0f)) {
+        basalt::log::error("basalt", "prefill fp4: a gateless first product takes a layer's experts, two-term token rows and a cap");
+        std::exit(1);
+    }
+    GemmArgs a{};
+    a.w_off = p.w_off; a.w_cols = (int) p.w_cols; a.half = (int) (p.w_rows / 2); a.a4 = (const uint8_t*) p.a4;
+    a.a4s = a.a4 + (size_t) p.tokens * (size_t) p.w_cols;
+    a.gs = p.gs; a.bounds = p.bounds; a.tile_off = p.tile_off; a.ids = p.ids; a.tail_off = p.tail_off;
+    a.base = p.base; a.stride = p.stride; a.blobs = p.blobs; a.blk_off = p.blk_off; a.n = p.n;
+    a.cu = cap; a.dst_f16 = (uint16_t*) a4h; a.dst = gsh;
+    launch256<true, false, true>(a, dim3((unsigned) (p.w_rows / kRows256), (unsigned) p.blocks, 1), (cudaStream_t) stream);
 }
 
 int run_length(const Group& g, int i0, int64_t row_cap) {

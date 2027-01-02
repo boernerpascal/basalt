@@ -40,6 +40,10 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
 /// plan() gives it, and blk_off[0..n] the first GEMM block (two tiles, 128 rows) of each expert and the total.
 ///  With blk_gate (n + 1 entries), also the first gate/up block of each expert in the TMA kernels' wider blocks.
 void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate = nullptr);
+/// plan_blocks (n < 1024) in two parts, for planes between a layer's two products that hold one part at a time: tile_off and blk_off
+/// [2][n + 1], each part's tiles and blocks counted from 0. The first part's experts are those whose rows end within rows / 2, so
+/// neither part has more than (rows + 1) / 2 rows and its largest expert's.
+void plan_halves(const int32_t* bounds, int n, int64_t rows, int32_t* tile_off, int32_t* blk_off, void* stream);
 /// The most GEMM blocks plan_blocks can give for `rows` rows over n experts.
 inline int64_t max_blocks(int64_t rows, int n) { return (rows + 2 * kTileTokens - 1) / (2 * kTileTokens) + n; }
 
@@ -95,6 +99,12 @@ struct Product {
     bool gelu = false;
 };
 void run(const Product& p, void* stream);
+/// The first product of a layer's experts without a gate, in one launch: h = relu(cap tanh(u s_up / cap))^2 of `up`'s rows (blobs or
+/// base, blk_off, tile_off, ids, tokens, `two` token planes, w_rows a multiple of 256, the 16-byte tail at tail_off). h leaves the
+/// kernel as the second product's activations and is never stored as floats: two FP4 terms a value in `a4h` [a4_bytes(rows,
+/// 2 w_rows, n)] under one token scale for every row, which its bound cap^2 allows. gsh [scale_count(rows, n)] gets that scale times
+/// the blob's s_down, so the plain second product over them (`two`, tile_off) is the expert's output.
+void run_relu2(const Product& up, float cap, void* a4h, float* gsh, void* stream);
 /// The 16-byte scale tail at `tail_off` of each of p's n blobs to dst[4 j .. 4 j + 3] (the tail swiglu reads).
 void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream);
 

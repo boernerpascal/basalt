@@ -221,7 +221,28 @@ __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned 
 // eight with the prmt.b32 unpack. Blocks 0..7 and 16..23 add first and blocks 8..15 last, which is st_gu_pair24's sum
 // after warp_sum's xor-16 step; the xor 8, 4, 2, 1 steps follow. So u, and h, are the bits of the staged gate/up
 // kernel followed by relu2_q8_1_entries_kernel.
-template<bool MASK>
+//
+// NV: NVFP4 up rows, a lane taking a sub-block of 16 values where MXFP4's takes half a block, in the same order, and u
+// scaled by the blob's s_up. The sums' order is not native_gu_multi_kernel's: u differs from its rows in the last bits.
+template<bool NV> constexpr int kHwRow = NV ? 432 : 408;   // a row of 768 values
+
+// Sub-block `h` (0, 1) of 32-value part `kbx` of an NVFP4 row in shared memory, and the activations it meets.
+__device__ __forceinline__ Split<39>::W nvfp4_load_smem(const uint8_t* row, int kbx, int h) {
+    const uint8_t* block = row + (kbx >> 1) * 36;
+    const int s = 2 * (kbx & 1) + h;
+    const int* q = reinterpret_cast<const int*>(block + 4 + 8 * s);
+    Split<39>::W r;
+    r.v[0] = get_int_from_table_16(q[0], kvalues_mxfp4);
+    r.v[1] = get_int_from_table_16(q[1], kvalues_mxfp4);
+    r.dw = nvfp4_scale_dev(block[s]);
+    return r;
+}
+__device__ __forceinline__ Mxfp4Q8Half nvfp4_load_q8_half(const block_q8_1* y, int h) {
+    const int* q = reinterpret_cast<const int*>(y->qs) + 4 * h;
+    return {q[0], q[1], q[2], q[3], __low2float(y->ds)};
+}
+
+template<bool MASK, bool NV>
 __global__ void __launch_bounds__(256, 4)
 native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
                                 const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
@@ -229,23 +250,33 @@ native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, 
                                 uint32_t* __restrict__ act_mask) {
     constexpr int kEnt = 4;
     __shared__ float tile[kEnt * 32];
-    __shared__ alignas(16) uint8_t stage[32 * 408];
+    constexpr int RB = kHwRow<NV>;
+    __shared__ alignas(16) uint8_t stage[32 * RB];
     __shared__ alignas(16) uint8_t sx[kEnt * 864];
+    const auto load_w = [](const uint8_t* row, int kbx, int h) {
+        if constexpr (NV) return nvfp4_load_smem(row, kbx, h);
+        else return mxfp4_load_smem<true, true>(row, kbx, h << 1);
+    };
+    const auto load_x = [](const block_q8_1* y, int h) {
+        if constexpr (NV) return nvfp4_load_q8_half(y, h);
+        else return st_load_q8_half(y, h << 1);
+    };
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, l = lane & 15, pair = (lane >> 4) * 2;
     pdl_wait();
     const int ngrp = *n_groups;
     if (ngrp <= (int) gridDim.y) pdl_launch_dependents();
     bool ran = false;
     for (int g = blockIdx.y; g < ngrp; g += gridDim.y) {
-        const auto* data = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.up_off + (size_t) blockIdx.x * 13056;
+        const auto* data = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.up_off + (size_t) blockIdx.x * (32 * RB);
         const int start = grp_start[g], end = grp_start[g + 1];
         if (start >= end) continue;
         const int tok = warp < kEnt && start + warp < end ? ent_tok[start + warp] : 0;
         if (ran) __syncthreads();
         ran = true;
-        const uint8_t* weights = stage + warp * 1632 + pair * 408;
+        const uint8_t* weights = stage + (warp * 4 + pair) * RB;
+        const float su = NV ? nvfp4_tail((const void*) grp_ptr[g], L)[1] : 1.0f;
 #pragma unroll
-        for (int i = threadIdx.x; i < 816; i += 256) mxfp4_cp_async_ca_16(stage + i * 16, data + i * 16);
+        for (int i = threadIdx.x; i < 2 * RB; i += 256) mxfp4_cp_async_ca_16(stage + i * 16, data + i * 16);
         for (int e = start; e < end; e += kEnt) {
             const int n = min(kEnt, end - e);
             if (e != start) __syncthreads();
@@ -266,10 +297,10 @@ native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, 
                     Mxfp4Q8Half x[N];
 #pragma unroll
                     for (int c = 0; c < N; c++)
-                        x[c] = st_load_q8_half(reinterpret_cast<const block_q8_1*>(sx) + 24 * c + (l >> 1) + 8 * p, (l & 1) << 1);
+                        x[c] = load_x(reinterpret_cast<const block_q8_1*>(sx) + 24 * c + (l >> 1) + 8 * p, l & 1);
 #pragma unroll
                     for (int r = 0; r < 2; r++) {
-                        const auto w = mxfp4_load_smem<true, true>(weights + r * 408, (l >> 1) + 8 * p, (l & 1) << 1);
+                        const auto w = load_w(weights + r * RB, (l >> 1) + 8 * p, l & 1);
 #pragma unroll
                         for (int c = 0; c < N; c++) {
                             const float product = mxfp4_apply_q8_half(w, x[c]);
@@ -295,13 +326,12 @@ native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, 
                 for (int pass = 0; pass < 3; pass++) {
                     const int p = pass == 0 ? 0 : 3 - pass;
                     const int kbx = (l >> 1) + 8 * p;
-                    const int iqs = (l & 1) << 1;
-                    const auto w0 = mxfp4_load_smem<true, true>(weights, kbx, iqs);
-                    const auto w1 = mxfp4_load_smem<true, true>(weights + 408, kbx, iqs);
+                    const auto w0 = load_w(weights, kbx, l & 1);
+                    const auto w1 = load_w(weights + RB, kbx, l & 1);
 #pragma unroll
                     for (int c = 0; c < kEnt; c++) {
                         if (c < 3 || n_ent == 4) {
-                            const Mxfp4Q8Half xc = st_load_q8_half(reinterpret_cast<const block_q8_1*>(sx) + 24 * c + kbx, iqs);
+                            const Mxfp4Q8Half xc = load_x(reinterpret_cast<const block_q8_1*>(sx) + 24 * c + kbx, l & 1);
                             const float p0 = mxfp4_apply_q8_half(w0, xc);
                             const float p1 = mxfp4_apply_q8_half(w1, xc);
                             if (pass == 2) {
@@ -332,7 +362,7 @@ native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, 
             else apply_wide(n);
             __syncthreads();
             if (warp < n) {
-                const float u = tile[32 * warp + lane];
+                const float u = NV ? tile[32 * warp + lane] * su : tile[32 * warp + lane];
                 const float r = u <= 0.0f ? 0.0f : fmaxf(L.relu2_cap * tanhf(u / L.relu2_cap), 0.0f);
                 const long long i = (long long) (e + warp) * L.n_ff + 32 * (long long) blockIdx.x + lane;
                 if constexpr (MASK) {
@@ -347,9 +377,9 @@ native_gu_relu2_halfwarp_kernel(const unsigned long long* __restrict__ grp_ptr, 
     }
 }
 
-inline bool mxfp4_gu_relu2_halfwarp_usable(const NativeExpertLayout& L) {
-    return L.gu_type == 39 && L.up_type == 39 && L.n_embd == 768 && L.up_row == 408 && L.n_ff % 32 == 0 &&
-           L.up_off % 16 == 0 && L.bytes % 16 == 0;
+inline bool gu_relu2_halfwarp_usable(const NativeExpertLayout& L) {
+    return L.up_type == L.gu_type && L.n_embd == 768 && L.n_ff % 32 == 0 && L.up_off % 16 == 0 && L.bytes % 16 == 0 &&
+           ((L.gu_type == 39 && L.up_row == kHwRow<false>) || (L.gu_type == 40 && L.up_row == kHwRow<true>));
 }
 
 inline bool mxfp4_gu_staged_usable(const NativeExpertLayout& L) {

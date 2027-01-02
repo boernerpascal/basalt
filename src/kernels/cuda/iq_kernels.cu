@@ -463,7 +463,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const bool v1 = g_grouped_v1;
     // Validate both planes before launching any reader of a resident expert.
     if (L.down_sectors && (L.colmajor_down || ACT != Act::Relu2 || L.relu2_cap != 16.f ||
-                           !mxfp4_gu_relu2_halfwarp_usable(L) || !mxfp4_down_staged_usable(L) ||
+                           !gu_relu2_halfwarp_usable(L) || !mxfp4_down_staged_usable(L) ||
                            L.up_off || L.down_off != 1671168 || L.bytes != 3342336)) {
         basalt::log::error("basalt", "native_expert_grouped: invalid MXFP4 sector layout");
         std::exit(1);
@@ -504,16 +504,14 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
         std::exit(1);
     }
-    // a gateless MXFP4 expert of latent 768: up rows, squared ReLU and q8_1 (and the sparse down's masks) in one kernel
-    const bool fused_relu2 = ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_halfwarp_usable(L);
+    // a gateless MXFP4 or NVFP4 expert of latent 768: up rows, squared ReLU and q8_1 (and the sparse down's masks) in one kernel
+    const bool fused_relu2 = ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && gu_relu2_halfwarp_usable(L);
     if (fused_relu2) {
         const dim3 ghw((unsigned) (L.n_ff / 32), (unsigned) gy);
-        if (sparse_dn)
-            launch_pdl(native_gu_relu2_halfwarp_kernel<true>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
-                       ent_tok, X, L, hq, act_mask);
-        else
-            launch_pdl(native_gu_relu2_halfwarp_kernel<false>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
-                       ent_tok, X, L, hq, (uint32_t*) nullptr);
+        const auto kernel = L.gu_type == 40 ? (sparse_dn ? native_gu_relu2_halfwarp_kernel<true, true> : native_gu_relu2_halfwarp_kernel<false, true>)
+                                            : (sparse_dn ? native_gu_relu2_halfwarp_kernel<true, false> : native_gu_relu2_halfwarp_kernel<false, false>);
+        launch_pdl(kernel, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq,
+                   sparse_dn ? act_mask : (uint32_t*) nullptr);
     } else if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",

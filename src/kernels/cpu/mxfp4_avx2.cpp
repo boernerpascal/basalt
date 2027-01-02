@@ -80,13 +80,20 @@ int active_groups(const float* const* ff, int n_groups, uint32_t* masks, int* ac
     return n_active;
 }
 
-// The halved E4M3 scales of 8 rows of an NVFP4 matrix (mxfp4_avx512.cpp's decode_ue4m3_half_16).
-inline __m256 ue4m3_half_8(const uint8_t* p) {
+// The halved E4M3 scales of 8 rows of an NVFP4 matrix (mxfp4_avx512.cpp's decode_ue4m3_half_16). `normal`: none of them is
+// subnormal (ue4m3_normal), which a loop over many rows asks once.
+inline __m256 ue4m3_half_8(const uint8_t* p, bool normal) {
     const __m256i v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) p));
-    const __m256 normal = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(v, 20), _mm256_set1_epi32(119 << 23)));
+    const __m256 s = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(v, 20), _mm256_set1_epi32(119 << 23)));
+    if (normal) [[likely]] return s;
     const __m256i sub_m = _mm256_cmpgt_epi32(_mm256_set1_epi32(8), v);
-    if (_mm256_testz_si256(sub_m, sub_m)) [[likely]] return normal;
-    return _mm256_blendv_ps(normal, _mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(1.0f / 1024.0f)), _mm256_castsi256_ps(sub_m));
+    return _mm256_blendv_ps(s, _mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(1.0f / 1024.0f)), _mm256_castsi256_ps(sub_m));
+}
+template <int N>
+inline bool ue4m3_normal(const uint8_t* p) {
+    __m128i least = _mm_loadu_si128((const __m128i*) p);
+    for (int i = 16; i < N; i += 16) least = _mm_min_epu8(least, _mm_loadu_si128((const __m128i*) (p + i)));
+    return _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_max_epu8(least, _mm_set1_epi8(8)), least)) == 0xffff;
 }
 
 // NV: an NVFP4 matrix (nvfp4_permute_down_colmajor), whose groups have a scale a row for each half of their columns, and its scale `sd`.
@@ -183,8 +190,9 @@ void rows(const uint8_t* w, int n_embd, int n_ff, float sd, const float* const* 
                         }
                     }
                     const uint8_t* sc = g_ptr + (size_t) (half * n_embd + r_base + p);
+                    const bool normal = !NV || ue4m3_normal<RP>(sc);
                     for (int v = 0; v < V; ++v) {
-                        const __m256 s = NV ? ue4m3_half_8(sc + 8 * v) : e8m0_half_8(sc + 8 * v);
+                        const __m256 s = NV ? ue4m3_half_8(sc + 8 * v, normal) : e8m0_half_8(sc + 8 * v);
                         for (int t = 0; t < NT; ++t)
                             _mm256_store_ps(acc[t] + 8 * v, _mm256_fmadd_ps(g[t][v], s, _mm256_load_ps(acc[t] + 8 * v)));
                     }
